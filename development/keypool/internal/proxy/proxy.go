@@ -1197,6 +1197,11 @@ func ms(d time.Duration) int64 { return d.Milliseconds() }
 // executes via the inner transport.
 func (t *retryTransport) exec(ctx context.Context, req *http.Request, key string, body []byte) (*http.Response, error) {
 	c := req.Clone(ctx)
+	// Auth swap: client auth in, pooled Bearer out. Anthropic-compat clients
+	// authenticate with x-api-key — drop it upstream-side so ollama cloud
+	// only ever sees the pool key's Authorization: Bearer (it rejects bare
+	// x-api-key, and forwarding a client's credential would shadow the swap).
+	c.Header.Del("X-Api-Key")
 	c.Header.Set("Authorization", "Bearer "+key)
 	if body != nil {
 		c.Body = io.NopCloser(bytes.NewReader(body))
@@ -1234,10 +1239,26 @@ func readErrorMessage(resp *http.Response) string {
 		return ""
 	}
 	var v struct {
-		Error string `json:"error"`
+		Error json.RawMessage `json:"error"`
 	}
-	if json.Unmarshal(body, &v) == nil {
-		return v.Error
+	if json.Unmarshal(body, &v) != nil || len(v.Error) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(v.Error, &s) == nil {
+		return s // {"error":"..."} — ollama native
+	}
+	// Nested object form: {"error":{"type":"api_error","message":"..."}}
+	// (anthropic-compat /v1/messages; OpenAI-compat uses type-less message).
+	var nested struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(v.Error, &nested) == nil && nested.Message != "" {
+		if nested.Type != "" && nested.Type != "api_error" {
+			return nested.Type + ": " + nested.Message
+		}
+		return nested.Message
 	}
 	return ""
 }
@@ -1302,6 +1323,17 @@ func readTokenMetrics(resp *http.Response, model string) tokenMetrics {
 		m.applyOllama(ollama)
 		return m
 	}
+	// Anthropic-compat (/v1/messages) and Responses (/v1/responses) bodies:
+	// usage with input_tokens/output_tokens.
+	var ant anthropicUsage
+	if json.Unmarshal(body, &ant) == nil {
+		var probe tokenMetrics
+		probe.applyAnthropic(ant)
+		if probe.PromptTokens > 0 || probe.OutputTokens > 0 {
+			m.applyAnthropic(ant)
+			return m
+		}
+	}
 	var openai openaiUsage
 	if json.Unmarshal(body, &openai) == nil && (openai.Usage.PromptTokens > 0 || openai.Usage.CompletionTokens > 0) {
 		m.applyOpenAI(openai)
@@ -1326,6 +1358,61 @@ func (m *tokenMetrics) applyOllama(o ollamaMetrics) {
 func (m *tokenMetrics) applyOpenAI(u openaiUsage) {
 	m.PromptTokens = u.Usage.PromptTokens
 	m.OutputTokens = u.Usage.CompletionTokens
+}
+
+// anthropicUsage is the input_tokens/output_tokens usage shape shared by the
+// anthropic-compat /v1/messages surface and the OpenAI-compat /v1/responses
+// surface (both use the Anthropic token naming):
+//   - non-streaming /v1/messages + /v1/responses: top-level usage
+//   - streaming /v1/messages SSE: message_start carries message.usage
+//     (input_tokens only), message_delta carries final usage totals
+//   - streaming /v1/responses SSE: response.completed carries response.usage
+type anthropicUsage struct {
+	Type string `json:"type"`
+	// Usage: non-streaming top level; message_delta (streaming messages);
+	// "usage" also carries output_tokens in message_start (usually 0).
+	Usage struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	// Message: message_start's snapshot of the message so far.
+	Message struct {
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+	// Response: response.completed's finished response (streaming responses).
+	Response struct {
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	} `json:"response"`
+}
+
+// applyAnthropic merges an anthropic-usage payload into m. Merging, not
+// overwriting: message_start (prompt only) and message_delta (final totals)
+// arrive as separate SSE events during one stream.
+func (m *tokenMetrics) applyAnthropic(a anthropicUsage) {
+	if a.Usage.InputTokens > 0 {
+		m.PromptTokens = a.Usage.InputTokens
+	}
+	if a.Message.Usage.InputTokens > 0 {
+		m.PromptTokens = a.Message.Usage.InputTokens
+	}
+	if a.Response.Usage.InputTokens > 0 {
+		m.PromptTokens = a.Response.Usage.InputTokens
+	}
+	if a.Usage.OutputTokens > 0 {
+		m.OutputTokens = a.Usage.OutputTokens
+	}
+	if a.Message.Usage.OutputTokens > 0 {
+		m.OutputTokens = a.Message.Usage.OutputTokens
+	}
+	if a.Response.Usage.OutputTokens > 0 {
+		m.OutputTokens = a.Response.Usage.OutputTokens
+	}
 }
 
 // metricReader is a pass-through io.ReadCloser that observes NDJSON (Ollama)
@@ -1415,6 +1502,21 @@ func (r *metricReader) processLine(line []byte) {
 	if bytes.HasPrefix(line, []byte("data: ")) {
 		payload = bytes.TrimSpace(line[6:])
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			return
+		}
+	}
+
+	var ant anthropicUsage
+	if json.Unmarshal(payload, &ant) == nil {
+		switch ant.Type {
+		case "message_start", "message_delta", "response.completed":
+			r.metrics.applyAnthropic(ant)
+			// message_delta / response.completed carry the final usage
+			// totals — mark capture done there, not at message_start
+			// (which arrives first and only knows prompt tokens).
+			if ant.Type != "message_start" && r.metrics.OutputTokens > 0 {
+				r.found = true
+			}
 			return
 		}
 	}

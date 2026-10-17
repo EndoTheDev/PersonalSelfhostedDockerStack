@@ -307,7 +307,19 @@ func isDupe(prev, cur any, preserveSystem bool) bool {
 		return false
 	}
 
-	return contentKey(p["content"]) == contentKey(c["content"])
+	pKey := contentKey(p["content"])
+	cKey := contentKey(c["content"])
+	// Two array-content messages with no text blocks (anthropic tool_use /
+	// thinking blocks, OpenAI image_url blocks) both key empty. Dropping the
+	// second would corrupt the conversation — never treat those as dupes.
+	if pKey == "" && cKey == "" {
+		pArr, pOK := p["content"].([]any)
+		cArr, cOK := c["content"].([]any)
+		if (pOK && len(pArr) > 0) || (cOK && len(cArr) > 0) {
+			return false
+		}
+	}
+	return pKey == cKey
 }
 
 // contentKey produces a comparable string from a message's content field,
