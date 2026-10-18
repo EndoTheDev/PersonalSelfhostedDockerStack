@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -60,12 +62,18 @@ func TestMetricReaderAnthropicSSE(t *testing.T) {
 	stream := "" +
 		"event: message_start\n" +
 		`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gemma4:31b","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}` + "\n\n" +
-		"event: content_block_start\n" +
-		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
-		"event: content_block_delta\n" +
-		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}` + "\n\n" +
-		"event: content_block_stop\n" +
-		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+			"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}` + "\n\n" +
+			"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}` + "\n\n" +
+			"event: content_block_stop\n" +
+			`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+			"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}` + "\n\n" +
+			"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"pong"}}` + "\n\n" +
+			"event: content_block_stop\n" +
+			`data: {"type":"content_block_stop","index":1}` + "\n\n" +
 		"event: message_delta\n" +
 		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_read_input_tokens":0,"output_tokens":2}}` + "\n\n" +
 		"event: message_stop\n" +
@@ -181,6 +189,106 @@ func TestExecSwapsAuthHeaders(t *testing.T) {
 	}
 	if gotVersion != "2023-06-01" {
 		t.Fatalf("anthropic-version must pass through, got %q", gotVersion)
+	}
+}
+
+// Two consecutive /v1/messages requests through the transport must draw
+// different pooled keys (lru rotation, same treatment as /api/chat and
+// /v1/chat/completions).
+func TestRoundTripRotatesPooledKeys(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":2}}`)
+	}))
+	defer up.Close()
+
+	rt, _ := newTestTransport(t, up.URL)
+	body := `{"model":"gemma4:31b","max_tokens":64,"messages":[{"role":"user","content":"ping"}]}`
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, up.URL+"/v1/messages", strings.NewReader(body))
+		req.Header.Set("X-Api-Key", "«redacted:sk-…»")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip %d: %v", i+1, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("RoundTrip %d: status %d", i+1, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotAuth) != 2 {
+		t.Fatalf("upstream saw %d requests, want 2", len(gotAuth))
+	}
+	if gotAuth[0] == "" || gotAuth[1] == "" {
+		t.Fatalf("requests must carry pooled keys upstream: %q, %q", gotAuth[0], gotAuth[1])
+	}
+	if gotAuth[0] == gotAuth[1] {
+		t.Fatalf("two consecutive requests must rotate keys: both drew %q", gotAuth[0])
+	}
+}
+
+// Tool-call roundtrip: client tool defs and tool_use/tool_result content pass
+// through compression and the auth swap unmodified, and an upstream tool_use
+// block reaches the client byte-identical.
+func TestRoundTripPassesAnthropicToolCall(t *testing.T) {
+	respBody := `{"id":"msg_1","type":"message","role":"assistant","model":"gemma4:31b","content":[{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Tokyo"}}],"stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":20}}`
+	var gotBody []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, respBody)
+	}))
+	defer up.Close()
+
+	rt, srv := newTestTransport(t, up.URL)
+	srv.compMu.Lock()
+	srv.compression = CompressionSettings{Enabled: true, RemoveDupes: true}
+	srv.compMu.Unlock()
+
+	reqBody := `{"model":"gemma4:31b","max_tokens":128,"tools":[{"name":"get_weather","description":"current weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_0","content":"sunny, 28c"},{"type":"text","text":"and in Tokyo?"}]}]}`
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, up.URL+"/v1/messages", strings.NewReader(reqBody))
+	req.Header.Set("X-Api-Key", "«redacted:sk-…»")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, out)
+	}
+	if string(out) != respBody {
+		t.Fatalf("tool_use block must reach client unchanged:\ngot:  %s\nwant: %s", out, respBody)
+	}
+
+	var upstream struct {
+		Tools    []json.RawMessage `json:"tools"`
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(gotBody, &upstream); err != nil {
+		t.Fatalf("upstream body invalid: %v (%s)", err, gotBody)
+	}
+	if len(upstream.Tools) != 1 || !strings.Contains(string(upstream.Tools[0]), `"get_weather"`) {
+		t.Fatalf("client tool defs not forwarded intact: %s", gotBody)
+	}
+	if len(upstream.Messages) == 0 || !strings.Contains(string(upstream.Messages[0].Content), `"toolu_0"`) {
+		t.Fatalf("tool_result message content not forwarded: %s", gotBody)
 	}
 }
 
