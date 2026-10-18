@@ -39,6 +39,16 @@
   #cfg th{width:160px}
   .qrow{display:flex;gap:8px;align-items:center;line-height:22px}
   .qlbl{width:52px;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  .agraph{overflow-x:auto;padding:4px 0;width:100%}
+  .amonths{display:grid;grid-template-columns:repeat(53,11px);gap:3px;font-size:10px;color:var(--dim);height:14px}
+  .amonths span{overflow:visible;white-space:nowrap}
+  .acells{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
+  .acells span{width:11px;height:11px;border-radius:2px;background:var(--rowline)}
+  .acells .l1{background:rgba(63,185,80,.25)}
+  .acells .l2{background:rgba(63,185,80,.45)}
+  .acells .l3{background:rgba(63,185,80,.7)}
+  .acells .l4{background:rgba(63,185,80,1)}
+  .acells .today{outline:1px solid var(--dim);outline-offset:1px}
 </style>
 </head>
 <body>
@@ -47,6 +57,10 @@
 
 <div class="grid" id="stats-cards"></div>
 <div id="last-upstream-err" style="display:none;margin-top:8px;font-size:0.85em"></div>
+
+<section><h2>Activity <span class="dim" id="activity-tot"></span></h2>
+<div class="agraph"><div class="amonths" id="activity-months"></div><div class="acells" id="activity-grid"></div></div>
+</section>
 
 <section><h2>Keys</h2>
 <table id="keys"><thead><tr><th>Key</th><th>Status</th><th>Uses</th><th>Last used</th><th>Quota</th><th></th></tr></thead><tbody></tbody></table>
@@ -145,6 +159,38 @@ function barColor(pct){
   return '#3fb950';
 }
 
+// GitHub-style activity grid: one cell per day, trailing 52 weeks, intensity
+// scaled against the busiest day. Days with no events stay empty cells —
+// the grid is built from the date range, not from the /admin/activity rows.
+function renderActivity(allRows){
+  // Draw the full 371-cell window, so fetch ?days=371 covers every rendered
+  // cell. Rows outside the range (there should be none) are ignored: they
+  // would skew max/intensity and inflate the header total.
+  const today=new Date();today.setHours(12,0,0,0); // noon: DST-proof day math
+  const start=new Date(today);start.setDate(start.getDate()-364);
+  while(start.getDay()!=0)start.setDate(start.getDate()-1); // align to Sunday
+  const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const startIso=iso(start),todayIso=iso(today);
+  const rows=allRows.filter(r=>r.date>=startIso&&r.date<=todayIso);
+  const byDate={};let max=1;
+  for(const r of rows){byDate[r.date]=r;if(r.count>max)max=r.count;}
+  let cells='',months='',col=0;
+  for(let cur=new Date(start);cur<=today;col++){
+    if(cur.getDate()==1)months+=`<span style="grid-column:${col+1}/span 4">${cur.toLocaleString('en',{month:'short'})}</span>`;
+    const r=byDate[iso(cur)];
+    const lvl=r?Math.min(4,Math.max(1,Math.ceil(r.count/max*4))):0;
+    const tip=r?`${r.date} · ${r.count} request${r.count==1?'':'s'}\nprompt ${r.prompt_tokens} · output ${r.output_tokens}\n${r.models||'no model'}`:`${iso(cur)} · no requests`;
+    const cls=(r?'l'+lvl:'')+(iso(cur)==todayIso?' today':'');
+    cells+=`<span class="${cls}" title="${esc(tip)}"></span>`;
+    cur.setDate(cur.getDate()+1);
+  }
+  $('#activity-months').innerHTML=months;
+  $('#activity-months').style.gridTemplateColumns=`repeat(${col},11px)`;
+  $('#activity-grid').innerHTML=cells;
+  const tot=rows.reduce((a,r)=>a+r.count,0);
+  $('#activity-tot').textContent=`${tot} requests over ${col} days`;
+}
+
 function renderStats(s){
   const cards=[['Requests',s.total],['OK',s.ok],['429',s.rate_429],['5xx',s.server_5xx],['Retries',s.retries],['Upstream Err',s.upstream_errors]];
   $('#stats-cards').innerHTML=cards.map(([l,n])=>`<div class="card"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join('');
@@ -203,6 +249,7 @@ function load(){
     $('#cfg').innerHTML=Object.entries(c).map(([k,v])=>`<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
     $('#c-sel').value=c.key_selection||'lru';
   });
+  fetch('/admin/activity?days=371').then(r=>r.json()).then(renderActivity).catch(()=>{});
   fetch('/admin/metrics').then(r=>r.json()).then(m=>{
     const tot=m.totals||{};
     const rows=[['Total requests',tot.requests],['Prompt tokens',tot.prompt_tokens],['Output tokens',tot.output_tokens],['Avg latency',tot.avg_latency_ms+' ms'],['Error rate',(tot.error_rate*100).toFixed(1)+'%']];

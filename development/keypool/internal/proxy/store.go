@@ -551,12 +551,25 @@ func (s *Store) SeedIfEmpty(providerName, upstream string, envKeys []string) (in
 
 // ---------- metrics ----------
 
+// categoryExpr is the usage-view label for an event row: chat requests
+// show their model; the Ollama web tools ride the generic mirror with no
+// model field and would otherwise vanish from per-model accounting (or
+// show up as mysterious model-less calls). Those get per-path labels.
+// Deriving at query time keeps the events schema untouched — path and
+// model are already stored per row.
+const categoryExpr = `CASE
+	WHEN model != '' THEN model
+	WHEN path = '/api/web_search' THEN 'web search'
+	WHEN path = '/api/web_fetch' THEN 'web fetch'
+	ELSE ''
+END`
+
 // Metrics is the aggregated data for the metrics dashboard. All slices are
 // non-nil (empty [] not null) so JSON marshals cleanly for the frontend.
 type Metrics struct {
 	Totals      MetricsTotals      `json:"totals"`
 	Statuses    []MetricsStatus    `json:"statuses"`
-	ByModel     []MetricsByModel   `json:"by_model"`
+	ByModel     []MetricsByModel   `json:"by_model"` // category rows: models + 'web search'/'web fetch'
 	ByKey       []MetricsByKey     `json:"by_key"`
 	ByDay       []MetricsByDay     `json:"by_day"`
 	Compression CompressionTotals  `json:"compression"`
@@ -688,10 +701,14 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 		return nil, err
 	}
 
-	rows, err = s.db.Query(`SELECT model, COUNT(*),
+	// By-category rows: models plus the labeled mirror endpoints. Wrapped in
+	// a subquery so GROUP BY and the label filter see the same expression.
+	rows, err = s.db.Query(`SELECT label, COUNT(*),
 		COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(output_tokens), 0),
 		COALESCE(AVG(latency_ms), 0)
-		FROM events WHERE model != '' AND ts >= ? GROUP BY model ORDER BY COUNT(*) DESC`, since)
+		FROM (SELECT ` + categoryExpr + ` AS label, prompt_tokens, output_tokens, latency_ms
+		      FROM events WHERE ts >= ?)
+		WHERE label != '' GROUP BY label ORDER BY COUNT(*) DESC`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -750,4 +767,45 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	}
 
 	return m, nil
+}
+
+// ActivityDay is one day's usage for the activity grid: request count,
+// token totals and the distinct categories hit that day (models plus the
+// labeled mirror endpoints, e.g. 'web search').
+type ActivityDay struct {
+	Date         string `json:"date"` // YYYY-MM-DD (server-local)
+	Count        int64  `json:"count"`
+	PromptTokens int64  `json:"prompt_tokens"`
+	OutputTokens int64  `json:"output_tokens"`
+	Models       string `json:"models"` // comma-separated, '' when only unlabeled rows
+}
+
+// DailyActivity returns per-day usage for the activity grid. days limits
+// the window (default 365). Days without events are simply absent — the
+// UI fills empty cells from the date range, not from rows.
+// ponytail: 32k rows GROUP BY day is instant in SQLite; no counter table.
+func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
+	if days <= 0 {
+		days = 365
+	}
+	// Local midnight of the first day in the window: Truncate(24h) would
+	// snap to a UTC-epoch boundary (e.g. 07:00 local for UTC+7) and leak
+	// ~17h of the day before the window start into the first bucket.
+	n := time.Now().AddDate(0, 0, -(days - 1))
+	since := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, time.Local).UnixMilli()
+	rows, err := s.db.Query(`SELECT
+		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
+		COUNT(*),
+		COALESCE(SUM(prompt_tokens), 0),
+		COALESCE(SUM(output_tokens), 0),
+		COALESCE(GROUP_CONCAT(DISTINCT NULLIF(` + categoryExpr + `, '')), '')
+		FROM events WHERE ts >= ? AND ts < ?
+		GROUP BY 1 ORDER BY 1`, since, time.Now().UnixMilli()+1)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows, func(r *sql.Rows) (ActivityDay, error) {
+		var a ActivityDay
+		return a, r.Scan(&a.Date, &a.Count, &a.PromptTokens, &a.OutputTokens, &a.Models)
+	})
 }

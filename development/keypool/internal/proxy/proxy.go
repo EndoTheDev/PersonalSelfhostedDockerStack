@@ -2097,6 +2097,7 @@ func envDurOr(key string, def time.Duration) time.Duration {
 // /admin/compression GET   — compression config
 // /admin/compression PUT   — update compression config
 // /admin/metrics    GET    — aggregated metrics ?hours= (default 0=all-time)
+// /admin/activity   GET    — per-day activity grid data ?days= (default 365)
 //
 // No auth — single-user localhost assumption (same as the proxy itself).
 // After any mutation, the server reloads the key pool so the proxy picks
@@ -2300,6 +2301,29 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(mm)
+		return
+	}
+
+	if path == "activity" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		days := 0
+		if v := r.URL.Query().Get("days"); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				days = int(n)
+			}
+		}
+		rows, err := s.store.DailyActivity(days)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		if rows == nil {
+			rows = []ActivityDay{}
+		}
+		json.NewEncoder(w).Encode(rows)
 		return
 	}
 
