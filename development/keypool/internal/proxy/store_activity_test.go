@@ -172,3 +172,46 @@ func TestDailyActivity_LocalMidnightBoundary(t *testing.T) {
 		t.Fatalf("days=2 want today + yesterday (2 reqs), got %+v", rows)
 	}
 }
+// TestMonthlyActivity pins the ?month=YYYY-MM contract: only that calendar
+// month's local days come back, the total is month-scoped (not a year total),
+// and an empty month is a clean empty grid, not an error.
+func TestMonthlyActivity(t *testing.T) {
+	s := mustStore(t)
+	now := time.Now()
+	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local)
+
+	// Inside the month: two events today.
+	seedActivity(t, s, first.Add(48*time.Hour).UnixMilli(), "glm-5.3", 100, 20)
+	seedActivity(t, s, first.Add(48*time.Hour+time.Minute).UnixMilli(), "glm-5.3", 1, 1)
+	// Last second of the previous month: must NOT land in this month.
+	seedActivity(t, s, first.Add(-time.Millisecond).UnixMilli(), "glm-5.3", 1, 1)
+	// First second after the month ends: must NOT land either.
+	seedActivity(t, s, first.AddDate(0, 1, 0).UnixMilli(), "glm-5.3", 1, 1)
+
+	m, err := s.MonthlyActivity(now.Year(), int(now.Month()))
+	if err != nil {
+		t.Fatalf("monthly activity: %v", err)
+	}
+	if m.Month != first.Format("2006-01") {
+		t.Fatalf("month = %q, want %q", m.Month, first.Format("2006-01"))
+	}
+	if m.Total != 2 || len(m.Days) != 1 || m.Days[0].Count != 2 {
+		t.Fatalf("want exactly one day bucket (2 reqs), got %+v", m)
+	}
+	want := first.Add(48 * time.Hour).Format("2006-01-02")
+	if m.Days[0].Date != want {
+		t.Fatalf("day = %q, want %q (mid-month bucket)", m.Days[0].Date, want)
+	}
+
+	// A month with no events: clean empty grid, total 0, no error.
+	// (Two months back — one back caught the 'first - 1ms' seed above,
+	// which is genuinely that month's data.)
+	prev := first.AddDate(0, -2, 0)
+	pm, err := s.MonthlyActivity(prev.Year(), int(prev.Month()))
+	if err != nil {
+		t.Fatalf("empty month: %v", err)
+	}
+	if pm.Total != 0 || len(pm.Days) != 0 {
+		t.Fatalf("empty month should come back clean, got %+v", pm)
+	}
+}

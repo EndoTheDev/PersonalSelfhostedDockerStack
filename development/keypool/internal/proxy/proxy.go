@@ -2097,7 +2097,8 @@ func envDurOr(key string, def time.Duration) time.Duration {
 // /admin/compression GET   — compression config
 // /admin/compression PUT   — update compression config
 // /admin/metrics    GET    — aggregated metrics ?hours= (default 0=all-time)
-// /admin/activity   GET    — per-day activity grid data ?days= (default 365)
+// /admin/activity   GET    — per-day activity grid data: ?days= (default 365)
+//                           or ?month=YYYY-MM (month grid + month total)
 //
 // No auth — single-user localhost assumption (same as the proxy itself).
 // After any mutation, the server reloads the key pool so the proxy picks
@@ -2307,6 +2308,22 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	if path == "activity" {
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w)
+			return
+		}
+		// ?days=N — legacy per-day window, unchanged shape ([]ActivityDay).
+		// ?month=YYYY-MM — one calendar month + its scoped total.
+		if v := r.URL.Query().Get("month"); v != "" {
+			month, err := time.ParseInLocation("2006-01", v, time.Local)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("month must be YYYY-MM"))
+				return
+			}
+			m, err := s.store.MonthlyActivity(month.Year(), int(month.Month()))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			json.NewEncoder(w).Encode(m)
 			return
 		}
 		days := 0

@@ -780,6 +780,13 @@ type ActivityDay struct {
 	Models       string `json:"models"` // comma-separated, '' when only unlabeled rows
 }
 
+// ActivityMonth is one month of grid data for /admin/activity?month=YYYY-MM.
+type ActivityMonth struct {
+	Month string        `json:"month"` // YYYY-MM (echoed from the request)
+	Total int64         `json:"total"` // month-scoped request total
+	Days  []ActivityDay `json:"days"`  // days of the month that have events
+}
+
 // DailyActivity returns per-day usage for the activity grid. days limits
 // the window (default 365). Days without events are simply absent — the
 // UI fills empty cells from the date range, not from rows.
@@ -792,7 +799,13 @@ func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
 	// snap to a UTC-epoch boundary (e.g. 07:00 local for UTC+7) and leak
 	// ~17h of the day before the window start into the first bucket.
 	n := time.Now().AddDate(0, 0, -(days - 1))
-	since := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, time.Local).UnixMilli()
+	since := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, time.Local)
+	return s.ActivityBetween(since, time.Now())
+}
+
+// ActivityBetween returns per-day usage for [from, to) in server-local
+// time. Rows are ordered oldest first; days without events are absent.
+func (s *Store) ActivityBetween(from, to time.Time) ([]ActivityDay, error) {
 	rows, err := s.db.Query(`SELECT
 		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
 		COUNT(*),
@@ -800,7 +813,7 @@ func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
 		COALESCE(SUM(output_tokens), 0),
 		COALESCE(GROUP_CONCAT(DISTINCT NULLIF(` + categoryExpr + `, '')), '')
 		FROM events WHERE ts >= ? AND ts < ?
-		GROUP BY 1 ORDER BY 1`, since, time.Now().UnixMilli()+1)
+		GROUP BY 1 ORDER BY 1`, from.UnixMilli(), to.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -808,4 +821,29 @@ func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
 		var a ActivityDay
 		return a, r.Scan(&a.Date, &a.Count, &a.PromptTokens, &a.OutputTokens, &a.Models)
 	})
+}
+
+// MonthlyActivity returns one calendar month's grid data: the day rows and
+// the month-scoped total. Months with no events come back as an empty
+// Days slice with Total 0 — a clean empty grid, not an error.
+func (s *Store) MonthlyActivity(year, month int) (ActivityMonth, error) {
+	// Local midnight of the 1st, and local midnight of the 1st of the month
+	// after — [first, first.AddDate(0,1,0)) is the full month in any TZ.
+	first := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.Local)
+	days, err := s.ActivityBetween(first, first.AddDate(0, 1, 0))
+	if err != nil {
+		return ActivityMonth{}, err
+	}
+	if days == nil {
+		days = []ActivityDay{}
+	}
+	var total int64
+	for _, d := range days {
+		total += d.Count
+	}
+	return ActivityMonth{
+		Month: first.Format("2006-01"),
+		Total: total,
+		Days:  days,
+	}, nil
 }

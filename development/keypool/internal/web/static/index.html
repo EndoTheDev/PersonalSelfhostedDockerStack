@@ -39,16 +39,27 @@
   #cfg th{width:160px}
   .qrow{display:flex;gap:8px;align-items:center;line-height:22px}
   .qlbl{width:52px;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
-  .agraph{overflow-x:auto;padding:4px 0;width:100%}
-  .amonths{display:grid;grid-template-columns:repeat(53,11px);gap:3px;font-size:10px;color:var(--dim);height:14px}
-  .amonths span{overflow:visible;white-space:nowrap}
+  .apanel{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-top:10px}
+  .aphead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .anav{padding:2px 10px;line-height:18px}
+  .atitle{font-weight:700;min-width:130px;text-align:center}
+  #activity-tot{margin-left:auto;font-size:12px}
+  .arow{display:flex;gap:5px;align-items:flex-start}
+  .awd{display:grid;grid-template-rows:repeat(7,11px);gap:3px;font-size:9px;color:var(--dim);text-align:right}
+  .awd i{font-style:normal;line-height:11px;height:11px}
   .acells{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
-  .acells span{width:11px;height:11px;border-radius:2px;background:var(--rowline)}
-  .acells .l1{background:rgba(63,185,80,.25)}
-  .acells .l2{background:rgba(63,185,80,.45)}
-  .acells .l3{background:rgba(63,185,80,.7)}
-  .acells .l4{background:rgba(63,185,80,1)}
-  .acells .today{outline:1px solid var(--dim);outline-offset:1px}
+  .acells span{width:11px;height:11px;border-radius:2px}
+  .acells .ghost{visibility:hidden}
+  :root{--ag-l0:#2d333b;--ag-l1:#0e4429;--ag-l2:#006d32;--ag-l3:#26a641;--ag-l4:#39d353}
+  @media (prefers-color-scheme: light){:root{--ag-l0:#ebedf0;--ag-l1:#9be9a8;--ag-l2:#40c463;--ag-l3:#30a14e;--ag-l4:#216e39}}
+  .acells .l0,.alegend .l0{background:var(--ag-l0)}
+  .acells .l1,.alegend .l1{background:var(--ag-l1)}
+  .acells .l2,.alegend .l2{background:var(--ag-l2)}
+  .acells .l3,.alegend .l3{background:var(--ag-l3)}
+  .acells .l4,.alegend .l4{background:var(--ag-l4)}
+  .alegend{display:flex;justify-content:flex-end;align-items:center;gap:3px;font-size:10px;color:var(--dim);margin-top:10px}
+  .alegend i{width:11px;height:11px;border-radius:2px;display:inline-block}
+  #atip{position:fixed;display:none;background:#24292f;color:#e6edf3;border-radius:6px;padding:4px 8px;font-size:12px;pointer-events:none;z-index:50;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.5)}
 </style>
 </head>
 <body>
@@ -58,8 +69,21 @@
 <div class="grid" id="stats-cards"></div>
 <div id="last-upstream-err" style="display:none;margin-top:8px;font-size:0.85em"></div>
 
-<section><h2>Activity <span class="dim" id="activity-tot"></span></h2>
-<div class="agraph"><div class="amonths" id="activity-months"></div><div class="acells" id="activity-grid"></div></div>
+<section><h2>Activity</h2>
+<div class="apanel">
+  <div class="aphead">
+    <button class="anav" onclick="shiftMonth(-1)" title="previous month">&lsaquo;</button>
+    <span class="atitle" id="a-title"></span>
+    <button class="anav" id="a-next" onclick="shiftMonth(1)" title="next month">&rsaquo;</button>
+    <span class="dim" id="activity-tot"></span>
+  </div>
+  <div class="arow">
+    <div class="awd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
+    <div class="acells" id="activity-grid"></div>
+  </div>
+  <div class="alegend">Less <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> More</div>
+</div>
+<div id="atip"></div>
 </section>
 
 <section><h2>Keys</h2>
@@ -159,36 +183,78 @@ function barColor(pct){
   return '#3fb950';
 }
 
-// GitHub-style activity grid: one cell per day, trailing 52 weeks, intensity
-// scaled against the busiest day. Days with no events stay empty cells —
-// the grid is built from the date range, not from the /admin/activity rows.
-function renderActivity(allRows){
-  // Draw the full 371-cell window, so fetch ?days=371 covers every rendered
-  // cell. Rows outside the range (there should be none) are ignored: they
-  // would skew max/intensity and inflate the header total.
-  const today=new Date();today.setHours(12,0,0,0); // noon: DST-proof day math
-  const start=new Date(today);start.setDate(start.getDate()-364);
-  while(start.getDay()!=0)start.setDate(start.getDate()-1); // align to Sunday
+// GitHub-style activity grid, one calendar month per view: week columns
+// (rows Sunday–Saturday), GitHub's 5-step ramp, prev/next month buttons.
+// No horizontal scrolling, ever — the view is at most 6 week columns wide.
+// Cells are built from the month's date range; /admin/activity?month= fills
+// in the days that have events.
+let aMonth=''; // displayed month, 'YYYY-MM'; '' = start at the current month
+
+function curMonthIso(){
+  const n=new Date();
+  return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}`;
+}
+function monthShift(iso,d){
+  let [y,m]=iso.split('-').map(Number);
+  m+=d;
+  return `${y+Math.floor((m-1)/12)}-${String(((m-1+12)%12)+1).padStart(2,'0')}`;
+}
+function shiftMonth(d){
+  aMonth=monthShift(aMonth||curMonthIso(),d); // '' if first fetch not back yet
+  loadActivity();
+}
+
+function renderActivity(m){
+  aMonth=m.month;
+  const [y,mo]=m.month.split('-').map(Number);
+  const first=new Date(y,mo-1,1); first.setHours(12,0,0,0); // noon: DST-proof day math
+  const nDays=new Date(y,mo,0).getDate();
+  const monthLabel=first.toLocaleString('en',{month:'long',year:'numeric'});
+  $('#a-title').textContent=monthLabel;
+  $('#a-next').disabled=m.month>=curMonthIso();
+  $('#activity-tot').textContent=`${m.total.toLocaleString()} requests in ${monthLabel}`;
+
+  const byDate={};let max=0;
+  for(const r of m.days){byDate[r.date]=r;if(r.count>max)max=r.count;}
+  max=Math.max(max,1); // zero-activity months still stay off the ramp
   const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  const startIso=iso(start),todayIso=iso(today);
-  const rows=allRows.filter(r=>r.date>=startIso&&r.date<=todayIso);
-  const byDate={};let max=1;
-  for(const r of rows){byDate[r.date]=r;if(r.count>max)max=r.count;}
-  let cells='',months='',col=0;
-  for(let cur=new Date(start);cur<=today;col++){
-    if(cur.getDate()==1)months+=`<span style="grid-column:${col+1}/span 4">${cur.toLocaleString('en',{month:'short'})}</span>`;
-    const r=byDate[iso(cur)];
+  const wd=d=>d.toLocaleString('en',{weekday:'short'}), mn=d=>d.toLocaleString('en',{month:'short'});
+
+  const cells=[];
+  // leading ghosts so day 1 lands on its weekday row (Sun=0 … Sat=6)
+  for(let i=0;i<first.getDay();i++)cells.push('<span class="ghost"></span>');
+  for(let d=1;d<=nDays;d++){
+    const day=new Date(y,mo-1,d); day.setHours(12,0,0,0);
+    const r=byDate[iso(day)]||null;
     const lvl=r?Math.min(4,Math.max(1,Math.ceil(r.count/max*4))):0;
-    const tip=r?`${r.date} · ${r.count} request${r.count==1?'':'s'}\nprompt ${r.prompt_tokens} · output ${r.output_tokens}\n${r.models||'no model'}`:`${iso(cur)} · no requests`;
-    const cls=(r?'l'+lvl:'')+(iso(cur)==todayIso?' today':'');
-    cells+=`<span class="${cls}" title="${esc(tip)}"></span>`;
-    cur.setDate(cur.getDate()+1);
+    const tip=r?`${r.count.toLocaleString()} request${r.count==1?'':'s'} on ${wd(day)}, ${mn(day)} ${day.getDate()}`
+               :`No requests on ${wd(day)}, ${mn(day)} ${day.getDate()}`;
+    cells.push(`<span class="l${lvl}" data-tip="${tip}"></span>`);
   }
-  $('#activity-months').innerHTML=months;
-  $('#activity-months').style.gridTemplateColumns=`repeat(${col},11px)`;
-  $('#activity-grid').innerHTML=cells;
-  const tot=rows.reduce((a,r)=>a+r.count,0);
-  $('#activity-tot').textContent=`${tot} requests over ${col} days`;
+  $('#activity-grid').innerHTML=cells.join('');
+}
+
+// tooltip: black rounded box following the pointer (delegated on the grid
+// container, which itself is never replaced by renderActivity)
+const grid=$('#activity-grid'), atip=$('#atip');
+function placeTip(e){
+  atip.style.left=Math.max(8,Math.min(window.innerWidth-atip.offsetWidth-8,e.clientX+12))+'px';
+  atip.style.top=Math.max(8,e.clientY-30)+'px';
+}
+grid.addEventListener('mousemove',e=>{
+  const c=e.target&&e.target.closest?e.target.closest('span[data-tip]'):null;
+  if(!c){atip.style.display='none';return;}
+  atip.textContent=c.dataset.tip;
+  atip.style.display='block';
+  placeTip(e);
+});
+grid.addEventListener('mouseleave',()=>atip.style.display='none');
+
+function loadActivity(){
+  fetch('/admin/activity?month='+(aMonth||curMonthIso()))
+    .then(r=>r.json())
+    .then(renderActivity)
+    .catch(()=>{});
 }
 
 function renderStats(s){
@@ -249,7 +315,7 @@ function load(){
     $('#cfg').innerHTML=Object.entries(c).map(([k,v])=>`<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
     $('#c-sel').value=c.key_selection||'lru';
   });
-  fetch('/admin/activity?days=371').then(r=>r.json()).then(renderActivity).catch(()=>{});
+  loadActivity();
   fetch('/admin/metrics').then(r=>r.json()).then(m=>{
     const tot=m.totals||{};
     const rows=[['Total requests',tot.requests],['Prompt tokens',tot.prompt_tokens],['Output tokens',tot.output_tokens],['Avg latency',tot.avg_latency_ms+' ms'],['Error rate',(tot.error_rate*100).toFixed(1)+'%']];
