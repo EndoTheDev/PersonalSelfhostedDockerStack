@@ -45,6 +45,12 @@
   .atitle{font-weight:700;min-width:130px;text-align:center}
   #activity-tot{margin-left:auto;font-size:12px}
   .arow{display:flex;gap:5px;align-items:flex-start}
+  /* year view: 12 month columns in GitHub calendar layout; x-scroll only a fallback */
+  .yrow{display:flex;gap:8px;flex:1;overflow-x:auto}
+  .amonth{flex:0 0 auto;cursor:pointer}
+  .amonth:hover .amlbl{text-decoration:underline}
+  .amlbl{font-size:9px;color:var(--dim);height:13px;line-height:13px;text-align:center}
+  .yawd{padding-top:16px}
   .awd{display:grid;grid-template-rows:repeat(7,11px);gap:3px;font-size:9px;color:var(--dim);text-align:right}
   .awd i{font-style:normal;line-height:11px;height:11px}
   .acells{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
@@ -70,16 +76,21 @@
 <div id="last-upstream-err" style="display:none;margin-top:8px;font-size:0.85em"></div>
 
 <section><h2>Activity</h2>
-<div class="apanel">
+<div class="apanel" id="a-panel">
   <div class="aphead">
-    <button class="anav" onclick="shiftMonth(-1)" title="previous month">&lsaquo;</button>
+    <button class="anav" id="a-prev" onclick="shiftMonth(-1)" title="previous month">&lsaquo;</button>
     <span class="atitle" id="a-title"></span>
     <button class="anav" id="a-next" onclick="shiftMonth(1)" title="next month">&rsaquo;</button>
+    <button class="anav" id="a-all" onclick="showYear()" title="back to the year view" style="display:none">All</button>
     <span class="dim" id="activity-tot"></span>
   </div>
-  <div class="arow">
+  <div class="arow" id="a-month-wrap" style="display:none">
     <div class="awd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
     <div class="acells" id="activity-grid"></div>
+  </div>
+  <div class="arow" id="a-year-wrap">
+    <div class="awd yawd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
+    <div class="yrow" id="activity-year"></div>
   </div>
   <div class="alegend">Less <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> More</div>
 </div>
@@ -183,12 +194,22 @@ function barColor(pct){
   return '#3fb950';
 }
 
-// GitHub-style activity grid, one calendar month per view: week columns
-// (rows Sunday–Saturday), GitHub's 5-step ramp, prev/next month buttons.
-// No horizontal scrolling, ever — the view is at most 6 week columns wide.
-// Cells are built from the month's date range; /admin/activity?month= fills
-// in the days that have events.
+// GitHub-style activity grid. The year calendar (12 trailing month columns)
+// is the default view; clicking a month column zooms into that calendar
+// month, the < > arrows walk months, "All" returns to the year.
+// Same visual language throughout: 7 day-rows (Sun=0…Sat=6), GitHub's
+// 5-step ramp, no frameworks. Month zoom keeps /admin/activity?month=
+// machinery; the year view reads /admin/activity?days=366.
 let aMonth=''; // displayed month, 'YYYY-MM'; '' = start at the current month
+let aYear=true; // year calendar is the default view
+
+// shared day-ramp helpers
+const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const cell=(day,r,max)=>{ // one grid cell: GitHub ramp step + hover tooltip
+  const d8=iso(day), n=r?r.count:0;
+  const lvl=n?Math.min(4,Math.max(1,Math.ceil(n/max*4))):0;
+  return `<span class="l${lvl}" data-tip="${d8}: ${n.toLocaleString()} request${n==1?'':'s'}"></span>`;
+};
 
 function curMonthIso(){
   const n=new Date();
@@ -200,60 +221,104 @@ function monthShift(iso,d){
   return `${y+Math.floor((m-1)/12)}-${String(((m-1+12)%12)+1).padStart(2,'0')}`;
 }
 function shiftMonth(d){
+  aYear=false;
   aMonth=monthShift(aMonth||curMonthIso(),d); // '' if first fetch not back yet
+  loadActivity();
+}
+function showYear(){
+  aYear=true;
   loadActivity();
 }
 
 function renderActivity(m){
   aMonth=m.month;
+  aYear=false;
   const [y,mo]=m.month.split('-').map(Number);
   const first=new Date(y,mo-1,1); first.setHours(12,0,0,0); // noon: DST-proof day math
   const nDays=new Date(y,mo,0).getDate();
   const monthLabel=first.toLocaleString('en',{month:'long',year:'numeric'});
   $('#a-title').textContent=monthLabel;
+  $('#a-prev').disabled=false;
   $('#a-next').disabled=m.month>=curMonthIso();
+  $('#a-all').style.display='';
+  $('#a-month-wrap').style.display='';
+  $('#a-year-wrap').style.display='none';
   $('#activity-tot').textContent=`${m.total.toLocaleString()} requests in ${monthLabel}`;
 
   const byDate={};let max=0;
   for(const r of m.days){byDate[r.date]=r;if(r.count>max)max=r.count;}
   max=Math.max(max,1); // zero-activity months still stay off the ramp
-  const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  const wd=d=>d.toLocaleString('en',{weekday:'short'}), mn=d=>d.toLocaleString('en',{month:'short'});
 
   const cells=[];
   // leading ghosts so day 1 lands on its weekday row (Sun=0 … Sat=6)
   for(let i=0;i<first.getDay();i++)cells.push('<span class="ghost"></span>');
   for(let d=1;d<=nDays;d++){
     const day=new Date(y,mo-1,d); day.setHours(12,0,0,0);
-    const r=byDate[iso(day)]||null;
-    const lvl=r?Math.min(4,Math.max(1,Math.ceil(r.count/max*4))):0;
-    const tip=r?`${r.count.toLocaleString()} request${r.count==1?'':'s'} on ${wd(day)}, ${mn(day)} ${day.getDate()}`
-               :`No requests on ${wd(day)}, ${mn(day)} ${day.getDate()}`;
-    cells.push(`<span class="l${lvl}" data-tip="${tip}"></span>`);
+    cells.push(cell(day,byDate[iso(day)]||null,max));
   }
   $('#activity-grid').innerHTML=cells.join('');
 }
 
-// tooltip: black rounded box following the pointer (delegated on the grid
-// container, which itself is never replaced by renderActivity)
-const grid=$('#activity-grid'), atip=$('#atip');
+// Year view: one column per calendar month, current month rightmost, built
+// from the trailing 366-day window the endpoint serves. Days before the
+// first column's month are simply not displayed.
+function renderYear(rows){
+  aYear=true;
+  $('#a-prev').disabled=true; // arrows walk months; meaningless on the year
+  $('#a-next').disabled=true;
+  $('#a-all').style.display='none';
+  $('#a-month-wrap').style.display='none';
+  $('#a-year-wrap').style.display='';
+  $('#activity-tot').textContent=`${rows.reduce((s,r)=>s+r.count,0).toLocaleString()} requests in the last 12 months`;
+
+  const byDate={};let max=0;
+  for(const r of rows){byDate[r.date]=r;if(r.count>max)max=r.count;}
+  max=Math.max(max,1);
+  const now=new Date(), months=[];
+  for(let i=0;i<12;i++)months.push(new Date(now.getFullYear(),now.getMonth()-i,1));
+  months.reverse(); // oldest first, current month rightmost
+  $('#a-title').textContent=`${months[0].toLocaleString('en',{month:'short',year:'numeric'})} – ${now.toLocaleString('en',{month:'short',year:'numeric'})}`;
+
+  $('#activity-year').innerHTML=months.map(first=>{
+    const y=first.getFullYear(),m=first.getMonth();
+    const nDays=new Date(y,m+1,0).getDate();
+    const cells=[];
+    for(let i=0;i<first.getDay();i++)cells.push('<span class="ghost"></span>');
+    for(let d=1;d<=nDays;d++){
+      const day=new Date(y,m,d); day.setHours(12,0,0,0);
+      cells.push(cell(day,byDate[iso(day)]||null,max));
+    }
+    return `<div class="amonth" data-month="${iso(first).slice(0,7)}" title="click to zoom into ${first.toLocaleString('en',{month:'long'})}"><div class="amlbl">${first.toLocaleString('en',{month:'short'})}</div><div class="acells">${cells.join('')}</div></div>`;
+  }).join('');
+}
+
+// tooltip: black rounded box following the pointer, click-to-zoom — both
+// delegated on the panel (#a-panel), which renderers never replace
+const panel=$('#a-panel'), atip=$('#atip');
 function placeTip(e){
   atip.style.left=Math.max(8,Math.min(window.innerWidth-atip.offsetWidth-8,e.clientX+12))+'px';
   atip.style.top=Math.max(8,e.clientY-30)+'px';
 }
-grid.addEventListener('mousemove',e=>{
+panel.addEventListener('mousemove',e=>{
   const c=e.target&&e.target.closest?e.target.closest('span[data-tip]'):null;
   if(!c){atip.style.display='none';return;}
   atip.textContent=c.dataset.tip;
   atip.style.display='block';
   placeTip(e);
 });
-grid.addEventListener('mouseleave',()=>atip.style.display='none');
+panel.addEventListener('mouseleave',()=>atip.style.display='none');
+panel.addEventListener('click',e=>{
+  const m=e.target&&e.target.closest?e.target.closest('.amonth'):null;
+  if(!m)return;
+  aYear=false;
+  aMonth=m.dataset.month;
+  loadActivity();
+});
 
 function loadActivity(){
-  fetch('/admin/activity?month='+(aMonth||curMonthIso()))
+  fetch(aYear?'/admin/activity?days=366':'/admin/activity?month='+(aMonth||curMonthIso()))
     .then(r=>r.json())
-    .then(renderActivity)
+    .then(d=>aYear?renderYear(d||[]):renderActivity(d))
     .catch(()=>{});
 }
 
