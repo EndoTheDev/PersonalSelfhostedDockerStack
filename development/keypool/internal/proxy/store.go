@@ -54,8 +54,9 @@ type Event struct {
 	TotalDuration int64  `json:"total_duration,omitempty"`  // nanoseconds (raw from Ollama)
 	LoadDuration  int64  `json:"load_duration,omitempty"`
 	PromptEvalDuration int64 `json:"prompt_eval_duration,omitempty"`
-	EvalDuration  int64  `json:"eval_duration,omitempty"`
-	Compressed    bool   `json:"compressed"`               // true if request body was compressed
+	EvalDuration       int64 `json:"eval_duration,omitempty"`
+	StreamMs           int64 `json:"stream_ms,omitempty"` // streaming wall time in ms (headers → stream end); 0 = non-streamed
+	Compressed         bool  `json:"compressed"`               // true if request body was compressed
 	PreBytes      int    `json:"pre_bytes,omitempty"`      // body bytes before compression
 	PostBytes     int    `json:"post_bytes,omitempty"`     // body bytes after compression
 	TokensSaved   int64  `json:"tokens_saved,omitempty"`   // estimated tokens saved by compression
@@ -177,6 +178,14 @@ CREATE TABLE IF NOT EXISTS settings (
 	}
 	// last_used tracking — when a key was last acquired by the pool.
 	if _, err := s.db.Exec(`ALTER TABLE keys ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !isDupColErr(err) {
+			return err
+		}
+	}
+	// Stream duration (ms) — stamped at stream end in metricReader.onDone.
+	// TPS = output_tokens / (stream_ms/1000) for streaming; for non-streamed
+	// rows eval_duration already carries the native timing.
+	if _, err := s.db.Exec(`ALTER TABLE events ADD COLUMN stream_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
 		if !isDupColErr(err) {
 			return err
 		}
@@ -420,11 +429,11 @@ func (s *Store) InsertEvent(e Event) (int64, error) {
 	res, err := s.db.Exec(
 		`INSERT INTO events (ts, key_id, method, path, status, latency_ms, retry, error_msg,
 		   model, prompt_tokens, output_tokens, total_duration, load_duration, prompt_eval_duration, eval_duration,
-		   compressed, pre_bytes, post_bytes, tokens_saved)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		   stream_ms, compressed, pre_bytes, post_bytes, tokens_saved)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.TS, keyID, e.Method, e.Path, e.Status, e.LatencyMs, e.Retry, e.ErrorMsg,
 		e.Model, e.PromptTokens, e.OutputTokens, e.TotalDuration, e.LoadDuration,
-		e.PromptEvalDuration, e.EvalDuration,
+		e.PromptEvalDuration, e.EvalDuration, e.StreamMs,
 		compressed, e.PreBytes, e.PostBytes, e.TokensSaved)
 	if err != nil {
 		return 0, err
@@ -436,13 +445,14 @@ func (s *Store) InsertEvent(e Event) (int64, error) {
 // the stream completes and the final chunk (with done:true + durations) has
 // been observed by the metricReader. Also computes tokens_saved from the
 // byte ratio when compression was applied.
-func (s *Store) UpdateEventMetrics(id int64, model string, promptTokens, outputTokens int, totalDuration, loadDuration, promptEvalDuration, evalDuration int64) error {
+func (s *Store) UpdateEventMetrics(id int64, model string, promptTokens, outputTokens int, totalDuration, loadDuration, promptEvalDuration, evalDuration, streamMs int64) error {
 	_, err := s.db.Exec(
 		`UPDATE events SET model = ?, prompt_tokens = ?, output_tokens = ?,
-		   total_duration = ?, load_duration = ?, prompt_eval_duration = ?, eval_duration = ?
+		   total_duration = ?, load_duration = ?, prompt_eval_duration = ?, eval_duration = ?,
+		   stream_ms = ?
 		 WHERE id = ?`,
 		model, promptTokens, outputTokens, totalDuration, loadDuration,
-		promptEvalDuration, evalDuration, id)
+		promptEvalDuration, evalDuration, streamMs, id)
 	if err != nil {
 		return err
 	}
@@ -479,7 +489,7 @@ func (s *Store) RecentEvents(limit int) ([]Event, error) {
 	rows, err := s.db.Query(
 		`SELECT id, ts, key_id, method, path, status, latency_ms, retry, error_msg,
 		   model, prompt_tokens, output_tokens, total_duration, load_duration, prompt_eval_duration, eval_duration,
-		   compressed, pre_bytes, post_bytes, tokens_saved
+		   stream_ms, compressed, pre_bytes, post_bytes, tokens_saved
 		 FROM events ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -490,7 +500,7 @@ func (s *Store) RecentEvents(limit int) ([]Event, error) {
 		var compressed int
 		if err := r.Scan(&e.ID, &e.TS, &keyID, &e.Method, &e.Path, &e.Status, &e.LatencyMs, &e.Retry, &e.ErrorMsg,
 			&e.Model, &e.PromptTokens, &e.OutputTokens, &e.TotalDuration, &e.LoadDuration,
-			&e.PromptEvalDuration, &e.EvalDuration,
+			&e.PromptEvalDuration, &e.EvalDuration, &e.StreamMs,
 			&compressed, &e.PreBytes, &e.PostBytes, &e.TokensSaved); err != nil {
 			return e, err
 		}
@@ -580,6 +590,7 @@ type MetricsTotals struct {
 	PromptTokens int64   `json:"prompt_tokens"`
 	OutputTokens int64   `json:"output_tokens"`
 	AvgLatencyMs float64 `json:"avg_latency_ms"`
+	AvgTokPerSec float64 `json:"avg_tps"` // aggregate: output tokens / streamed seconds
 	ErrorRate    float64 `json:"error_rate"`
 }
 
@@ -594,6 +605,7 @@ type MetricsByModel struct {
 	PromptTokens int64   `json:"prompt_tokens"`
 	OutputTokens int64   `json:"output_tokens"`
 	AvgLatencyMs float64 `json:"avg_latency_ms"`
+	AvgTokPerSec float64 `json:"avg_tps"` // aggregate: output tokens / streamed seconds
 }
 
 type MetricsByKey struct {
@@ -603,6 +615,7 @@ type MetricsByKey struct {
 	PromptTokens int64   `json:"prompt_tokens"`
 	OutputTokens int64   `json:"output_tokens"`
 	AvgLatencyMs float64 `json:"avg_latency_ms"`
+	AvgTokPerSec float64 `json:"avg_tps"` // aggregate: output tokens / streamed seconds
 }
 
 type MetricsByDay struct {
@@ -640,6 +653,22 @@ func scanRows[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, erro
 	return out, rows.Err()
 }
 
+// avgTPSExpr is the aggregate tok/s expression over a column prefix ("" for
+// the plain events table, "e." for the by_key join). Per-request rate over
+// rows that CAN derive one, averaged (NULLs excluded by AVG) — mirrors the
+// avg_latency_ms semantics. Seconds per row: stream_ms when stamped
+// (streaming wall time), else ollama's native eval_duration (ns → s, the
+// /api/chat non-streamed shape). Per-request averaging matters: a
+// SUM(tokens)/SUM(seconds) aggregate explodes when legacy rows carry tokens
+// but no timing (measured 4.4M tok/s against the live store — 10k old rows
+// with zero streamed seconds pooled into one ratio).
+func avgTPSExpr(prefix string) string {
+	return `COALESCE(AVG(CASE
+	   WHEN ` + prefix + `stream_ms > 0 THEN ` + prefix + `output_tokens / (` + prefix + `stream_ms / 1000.0)
+	   WHEN ` + prefix + `eval_duration > 0 THEN ` + prefix + `output_tokens / (` + prefix + `eval_duration / 1000000000.0)
+	   ELSE NULL END), 0)`
+}
+
 // Metrics returns aggregated event data for the metrics dashboard. hours
 // controls the time window for all queries (0 = all-time). Bucket size for
 // by_day adapts: minute for ≤1h, hourly for ≤24h, daily otherwise.
@@ -673,10 +702,11 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 		COALESCE(SUM(prompt_tokens), 0),
 		COALESCE(SUM(output_tokens), 0),
 		COALESCE(AVG(latency_ms), 0),
+		` + avgTPSExpr("") + `,
 		CASE WHEN COUNT(*) > 0 THEN CAST(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS REAL) / COUNT(*) ELSE 0 END
 		FROM events WHERE ts >= ?`, since).Scan(
 		&m.Totals.Requests, &m.Totals.PromptTokens, &m.Totals.OutputTokens,
-		&m.Totals.AvgLatencyMs, &m.Totals.ErrorRate,
+		&m.Totals.AvgLatencyMs, &m.Totals.AvgTokPerSec, &m.Totals.ErrorRate,
 	); err != nil {
 		return nil, err
 	}
@@ -705,8 +735,9 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	// a subquery so GROUP BY and the label filter see the same expression.
 	rows, err = s.db.Query(`SELECT label, COUNT(*),
 		COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		COALESCE(AVG(latency_ms), 0)
-		FROM (SELECT ` + categoryExpr + ` AS label, prompt_tokens, output_tokens, latency_ms
+		COALESCE(AVG(latency_ms), 0), ` + avgTPSExpr("") + `
+		FROM (SELECT ` + categoryExpr + ` AS label, prompt_tokens, output_tokens, latency_ms,
+		      stream_ms, eval_duration
 		      FROM events WHERE ts >= ?)
 		WHERE label != '' GROUP BY label ORDER BY COUNT(*) DESC`, since)
 	if err != nil {
@@ -714,7 +745,7 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	}
 	if m.ByModel, err = scanRows(rows, func(r *sql.Rows) (MetricsByModel, error) {
 		var bm MetricsByModel
-		return bm, r.Scan(&bm.Model, &bm.Count, &bm.PromptTokens, &bm.OutputTokens, &bm.AvgLatencyMs)
+		return bm, r.Scan(&bm.Model, &bm.Count, &bm.PromptTokens, &bm.OutputTokens, &bm.AvgLatencyMs, &bm.AvgTokPerSec)
 	}); err != nil {
 		return nil, err
 	}
@@ -722,7 +753,7 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	rows, err = s.db.Query(`SELECT e.key_id,
 		COALESCE(NULLIF(k.name, ''), 'key ' || e.key_id),
 		COUNT(*), COALESCE(SUM(e.prompt_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
-		COALESCE(AVG(e.latency_ms), 0)
+		COALESCE(AVG(e.latency_ms), 0), ` + avgTPSExpr("e.") + `
 		FROM events e LEFT JOIN keys k ON e.key_id = k.id
 		WHERE e.key_id IS NOT NULL AND e.ts >= ?
 		GROUP BY e.key_id ORDER BY COUNT(*) DESC`, since)
@@ -731,7 +762,7 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	}
 	if m.ByKey, err = scanRows(rows, func(r *sql.Rows) (MetricsByKey, error) {
 		var bk MetricsByKey
-		return bk, r.Scan(&bk.KeyID, &bk.KeyName, &bk.Count, &bk.PromptTokens, &bk.OutputTokens, &bk.AvgLatencyMs)
+		return bk, r.Scan(&bk.KeyID, &bk.KeyName, &bk.Count, &bk.PromptTokens, &bk.OutputTokens, &bk.AvgLatencyMs, &bk.AvgTokPerSec)
 	}); err != nil {
 		return nil, err
 	}

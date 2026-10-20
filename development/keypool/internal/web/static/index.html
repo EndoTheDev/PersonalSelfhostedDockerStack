@@ -337,10 +337,22 @@ function renderStats(s){
   }
 }
 
+// TPS derivation, both surfaces: streaming rows carry stream_duration_ms
+// (stamped at stream end by the proxy), /api/chat non-streamed rows carry
+// the ollama-native eval_duration in ns. OpenAI non-streamed rows carry
+// neither — no TPS shown for those.
+const tpsOf=e=>{
+  if(!e.output_tokens)return null;
+  if(e.stream_duration_ms>0)return e.output_tokens*1000/e.stream_duration_ms;
+  if(e.eval_duration>0)return e.output_tokens/(e.eval_duration/1e9);
+  return null;
+};
+const fmtTps=v=>!v?'—':v>=100?v.toFixed(0):v>=10?v.toFixed(1):v.toFixed(2);
+
 function logLine(entry){
   const cls = entry.status>=500?'err':entry.status>=400?'warn':'ok';
   const el=document.createElement('div');
-  el.innerHTML=`<span class="dim">${fmt(entry.time)}</span> <span class="${cls}">${entry.status}</span> key#${entry.key} ${esc(entry.method)} ${esc(entry.path)} <span class="dim">${entry.latency_ms}ms</span>${entry.retried?' <span class="warn">(retried)</span>':''}`;
+  el.innerHTML=`<span class="dim">${fmt(entry.time)}</span> <span class="${cls}">${entry.status}</span> key#${entry.key} ${esc(entry.method)} ${esc(entry.path)} <span class="dim">${entry.latency_ms}ms</span><span class="dim">${tpsOf(entry)!=null?' · '+fmtTps(tpsOf(entry))+' tok/s':''}</span>${entry.retried?' <span class="warn">(retried)</span>':''}`;
   const log=$('#log'); log.prepend(el);
   while(log.children.length>300) log.lastChild.remove();
 }
@@ -383,10 +395,10 @@ function load(){
   loadActivity();
   fetch('/admin/metrics').then(r=>r.json()).then(m=>{
     const tot=m.totals||{};
-    const rows=[['Total requests',tot.requests],['Prompt tokens',tot.prompt_tokens],['Output tokens',tot.output_tokens],['Avg latency',tot.avg_latency_ms+' ms'],['Error rate',(tot.error_rate*100).toFixed(1)+'%']];
-    let html='<tr><th></th><th>count</th><th>prompt</th><th>output</th><th>avg ms</th></tr>';
-    for(const b of m.by_key||[]) html+=`<tr><td>${esc(b.key_name)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td></tr>`;
-    for(const b of m.by_model||[]) html+=`<tr><td class="dim">${esc(b.model)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td></tr>`;
+    const rows=[['Total requests',tot.requests],['Prompt tokens',tot.prompt_tokens],['Output tokens',tot.output_tokens],['Avg latency',tot.avg_latency_ms+' ms'],['Avg TPS',fmtTps(tot.avg_tps)],['Error rate',(tot.error_rate*100).toFixed(1)+'%']];
+    let html='<tr><th></th><th>count</th><th>prompt</th><th>output</th><th>avg ms</th><th>tok/s</th></tr>';
+    for(const b of m.by_key||[]) html+=`<tr><td>${esc(b.key_name)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
+    for(const b of m.by_model||[]) html+=`<tr><td class="dim">${esc(b.model)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
     $('#metrics').innerHTML=html;
   });
 }

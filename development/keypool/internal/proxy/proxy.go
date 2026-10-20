@@ -550,6 +550,7 @@ type ReqEntry struct {
 	LoadDuration       int64     `json:"load_duration,omitempty"`
 	PromptEvalDuration int64     `json:"prompt_eval_duration,omitempty"`
 	EvalDuration       int64     `json:"eval_duration,omitempty"`
+	StreamDuration     int64     `json:"stream_duration_ms,omitempty"` // ms: response headers → stream end (streaming only; 0 = non-streamed — native eval_duration carries the timing instead)
 	Compressed         bool      `json:"compressed,omitempty"`
 	TokensSaved        int64     `json:"tokens_saved,omitempty"`
 }
@@ -617,6 +618,7 @@ func (r *ringBuffer) UpdateMetrics(t time.Time, m tokenMetrics, reclassify bool,
 			r.buf[idx].LoadDuration = m.LoadDuration
 			r.buf[idx].PromptEvalDuration = m.PromptEvalDuration
 			r.buf[idx].EvalDuration = m.EvalDuration
+			r.buf[idx].StreamDuration = m.StreamMs
 			if m.TokensSaved > 0 {
 				r.buf[idx].TokensSaved = m.TokensSaved
 			}
@@ -1007,12 +1009,19 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	var model string
+	streamReq := false
 	if len(bodyBuf) > 0 {
 		var reqBody struct {
-			Model string `json:"model"`
+			Model  string `json:"model"`
+			Stream *bool  `json:"stream"`
 		}
 		if json.Unmarshal(bodyBuf, &reqBody) == nil {
 			model = reqBody.Model
+			// Ollama's chat/generate default to stream=true when the client
+			// omits the flag — the omission is a streaming request. Callers
+			// gate on chat paths; a stream-less JSON endpoint (web_search)
+			// never reaches the JSON-stream wrap.
+			streamReq = reqBody.Stream == nil || *reqBody.Stream
 		}
 	}
 	baseMetrics := tokenMetrics{Model: model}
@@ -1067,7 +1076,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			if err3 == nil {
 				retryMsg := readErrorMessage(resp2)
 				t.pool().Release(i2, resp2.StatusCode, t.srv.cooldown())
-				return t.finalize(inFlightID, i2, resp2, cancel, method, path, start, model, true, retryMsg, baseMetrics)
+				return t.finalize(inFlightID, i2, resp2, cancel, method, path, start, model, true, retryMsg, baseMetrics, streamReq)
 			}
 		}
 		// Upstream unreachable — return error to ReverseProxy, its
@@ -1099,7 +1108,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			retryMsg := readErrorMessage(resp2)
 			t.pool().Release(i2, resp2.StatusCode, t.srv.cooldown())
-			return t.finalize(inFlightID, i2, resp2, cancel, method, path, start, model, true, retryMsg, baseMetrics)
+			return t.finalize(inFlightID, i2, resp2, cancel, method, path, start, model, true, retryMsg, baseMetrics, streamReq)
 		}
 		// No second key available; return the original error response.
 		cancel()
@@ -1109,7 +1118,7 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.logf("key=%d status=%d retry=false(all_cooling)", keyIdx, resp.StatusCode)
 		return resp, nil
 	}
-	return t.finalize(inFlightID, keyIdx, resp, cancel, method, path, start, model, false, readErrorMessage(resp), baseMetrics)
+	return t.finalize(inFlightID, keyIdx, resp, cancel, method, path, start, model, false, readErrorMessage(resp), baseMetrics, streamReq)
 }
 
 // finalize records a completed request (success or non-retryable error),
@@ -1117,26 +1126,37 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // Shared by the retry-success and normal-success paths in RoundTrip.
 // cancel is passed so the metricReader can cancel the upstream
 // connection on streaming idle timeout.
-func (t *retryTransport) finalize(inFlightID int64, keyIdx int, resp *http.Response, cancel context.CancelFunc, method, path string, start time.Time, model string, retried bool, msg string, baseMetrics tokenMetrics) (*http.Response, error) {
+func (t *retryTransport) finalize(inFlightID int64, keyIdx int, resp *http.Response, cancel context.CancelFunc, method, path string, start time.Time, model string, retried bool, msg string, baseMetrics tokenMetrics, streamReq bool) (*http.Response, error) {
 	t.srv.removeInFlight(inFlightID)
 
-	// Capture token metrics from non-streaming 2xx JSON responses.
+	ct := resp.Header.Get("Content-Type")
+	// Ollama cloud drift (2026-10): /api/chat streams NDJSON but serves it
+	// under Content-Type: application/json — the old ndjson-only check stopped
+	// detecting streams, so tokens were never backfilled on /api/chat traffic
+	// (see card t_bb86b1d2). The request's stream flag (omitted = true) is the
+	// reliable signal. Gated to chat/generate so stream-less JSON endpoints
+	// (web_search, /api/balance) never get the streaming idle-timeout timer.
+	isOllamaChat := path == "/api/chat" || path == "/api/generate"
+	jsonStream := streamReq && isOllamaChat && strings.HasPrefix(ct, "application/json")
+
+	// Capture token metrics from non-streaming 2xx JSON responses. A JSON
+	// chat stream stays out — the metricReader backfills from the stream.
 	metrics := tokenMetrics{Model: model, PreBytes: baseMetrics.PreBytes, PostBytes: baseMetrics.PostBytes}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "application/json") {
-			metrics = readTokenMetrics(resp, model)
-			metrics.PreBytes = baseMetrics.PreBytes
-			metrics.PostBytes = baseMetrics.PostBytes
-		}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && strings.HasPrefix(ct, "application/json") && !jsonStream {
+		metrics = readTokenMetrics(resp, model)
+		metrics.PreBytes = baseMetrics.PreBytes
+		metrics.PostBytes = baseMetrics.PostBytes
 	}
 
 	eventID, entryTime := t.record(keyIdx, resp.StatusCode, method, path, time.Since(start), retried, msg, metrics)
 
-	// Wrap streaming 2xx responses (NDJSON or SSE) so token metrics from the
-	// final chunk are backfilled when the stream completes.
+	// Wrap streaming 2xx responses (NDJSON or SSE, and JSON-disguised ollama
+	// chat streams) so token metrics from the final chunk are backfilled when
+	// the stream completes.
 	wrapped := false
 	if metrics.OutputTokens == 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "application/x-ndjson") || strings.HasPrefix(ct, "text/event-stream") {
+		isStreamCT := strings.HasPrefix(ct, "application/x-ndjson") || strings.HasPrefix(ct, "text/event-stream")
+		if isStreamCT || jsonStream {
 			sm := &tokenMetrics{Model: model, PreBytes: metrics.PreBytes, PostBytes: metrics.PostBytes}
 			idleTimeout := t.srv.timeout()
 			mr := &metricReader{
@@ -1144,6 +1164,7 @@ func (t *retryTransport) finalize(inFlightID int64, keyIdx int, resp *http.Respo
 				metrics:     sm,
 				cancel:      cancel,
 				idleTimeout: idleTimeout,
+				started:     time.Now(), // stream window start = TTFT boundary
 			}
 			mr.onDone = func() {
 				if mr.timedOut {
@@ -1156,6 +1177,17 @@ func (t *retryTransport) finalize(inFlightID int64, keyIdx int, resp *http.Respo
 					}
 					t.srv.notify()
 					return
+				}
+				// Nothing recognized in the stream (e.g. a stream-less JSON
+				// endpoint) — backfilling zeros would stomp the entry.
+				if !mr.found {
+					return
+				}
+				// Stamp stream duration at stream end. A client that hangs up
+				// mid-stream (Close) still gets a stamp: tokens-so-far over
+				// elapsed-so-far is the honest rate for a cancelled call.
+				if d := time.Since(mr.started).Milliseconds(); d > 0 {
+					sm.StreamMs = d
 				}
 				t.srv.updateEntryMetrics(eventID, entryTime, *sm)
 			}
@@ -1277,6 +1309,7 @@ type tokenMetrics struct {
 	PreBytes           int   // body bytes before compression (0 if not compressed)
 	PostBytes          int   // body bytes after compression (0 if not compressed)
 	TokensSaved        int64 // estimated tokens saved (backfilled for streaming)
+	StreamMs           int64 // streaming wall time (ms, headers → stream end); stamped on stream end, 0 for non-streaming
 }
 
 // ollamaMetrics is the Ollama native response shape for token + duration
@@ -1419,7 +1452,8 @@ func (m *tokenMetrics) applyAnthropic(a anthropicUsage) {
 // or SSE (OpenAI) streaming responses, extracting token metrics from the
 // final chunk. Bytes are passed to the caller unchanged — the client gets
 // the exact same stream. The onDone callback fires once when the stream
-// ends (EOF or Close), regardless of whether metrics were found.
+// ends (EOF or Close, after flushTail has offered the trailing line);
+// onDone itself backfills only when metrics were recognized (mr.found).
 //
 // idleTimeout: if no data arrives for this duration, the context is cancelled,
 // which closes the upstream connection. timedOut is set so onDone knows to
@@ -1435,6 +1469,10 @@ type metricReader struct {
 	timer       *time.Timer
 	idleTimeout time.Duration
 	timedOut    bool
+	// started is stamped when the reader wraps the upstream body (response
+	// headers = TTFT boundary). StreamMs = time.Since(started) at stream end
+	// — with the backfilled output tokens that gives TPS.
+	started time.Time
 }
 
 func (r *metricReader) Read(p []byte) (int, error) {
@@ -1447,6 +1485,7 @@ func (r *metricReader) Read(p []byte) (int, error) {
 	}
 	if err != nil {
 		r.stopTimer()
+		r.flushTail()
 		r.once.Do(r.onDone)
 	}
 	return n, err
@@ -1454,11 +1493,25 @@ func (r *metricReader) Read(p []byte) (int, error) {
 
 func (r *metricReader) Close() error {
 	r.stopTimer()
+	r.flushTail()
 	r.once.Do(r.onDone)
 	if r.cancel != nil {
 		r.cancel()
 	}
 	return r.src.Close()
+}
+
+// flushTail processes the buffered trailing line at stream end. Covers the
+// JSON one-shot response (no trailing newline, never a complete line during
+// Read) — with the JSON-stream wrap, /api/chat stream:false gets its ollama
+// fields parsed here too. No-op once metrics were found.
+func (r *metricReader) flushTail() {
+	if r.found || len(r.buf) == 0 {
+		return
+	}
+	line := append([]byte(nil), r.buf...)
+	r.buf = nil
+	r.processLine(bytes.TrimSpace(line))
 }
 
 func (r *metricReader) stopTimer() {
@@ -1824,6 +1877,7 @@ func (s *Server) hydrateStats() error {
 			LoadDuration:       e.LoadDuration,
 			PromptEvalDuration: e.PromptEvalDuration,
 			EvalDuration:       e.EvalDuration,
+			StreamDuration:     e.StreamMs,
 			Compressed:         e.Compressed,
 			TokensSaved:        e.TokensSaved,
 		})
@@ -1919,7 +1973,7 @@ func (s *Server) inFlightSnapshot() []InFlightEntry {
 func (s *Server) updateEntryMetrics(eventID int64, entryTime time.Time, m tokenMetrics) {
 	if s.store != nil && eventID > 0 {
 		_ = s.store.UpdateEventMetrics(eventID, m.Model, m.PromptTokens, m.OutputTokens,
-			m.TotalDuration, m.LoadDuration, m.PromptEvalDuration, m.EvalDuration)
+			m.TotalDuration, m.LoadDuration, m.PromptEvalDuration, m.EvalDuration, m.StreamMs)
 	}
 	// Backfill tokens_saved in the ring buffer and atomic counter for
 	// streaming responses. The DB row was updated by UpdateEventMetrics
@@ -1931,12 +1985,12 @@ func (s *Server) updateEntryMetrics(eventID int64, entryTime time.Time, m tokenM
 			saved = 0
 		}
 		s.st.saved.Add(saved - m.TokensSaved) // add the delta (m.TokensSaved was 0 at record time)
-		s.st.log.UpdateMetrics(entryTime, tokenMetrics{
-			Model:        m.Model,
-			PromptTokens: m.PromptTokens,
-			OutputTokens: m.OutputTokens,
-			TokensSaved:  saved,
-		}, false, 0, "")
+		// Full copy with the delta applied — dropping the duration fields
+		// here would blank the row's native timings and stream duration in
+		// the ring buffer (the DB row keeps them, the in-memory view didn't).
+		m2 := m
+		m2.TokensSaved = saved
+		s.st.log.UpdateMetrics(entryTime, m2, false, 0, "")
 	} else {
 		s.st.log.UpdateMetrics(entryTime, m, false, 0, "")
 	}
