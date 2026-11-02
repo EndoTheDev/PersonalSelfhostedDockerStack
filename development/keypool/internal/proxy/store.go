@@ -800,6 +800,30 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	return m, nil
 }
 
+// MonthTokens returns month-scoped (day, model) token sums from the event
+// log — the durable request record (the PAYG card's usage_log role; the
+// events table already carries ts/model/tokens per request). Local month
+// window, same as the activity grid; rows ordered by day then model.
+func (s *Store) MonthTokens(year, month int) ([]TokenRow, error) {
+	first := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.Local)
+	rows, err := s.db.Query(`SELECT
+		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
+		model,
+		COALESCE(SUM(prompt_tokens), 0),
+		COALESCE(SUM(output_tokens), 0)
+		FROM events
+		WHERE ts >= ? AND ts < ? AND model != ''
+		  AND (prompt_tokens > 0 OR output_tokens > 0)
+		GROUP BY 1, 2 ORDER BY 1`, first.UnixMilli(), first.AddDate(0, 1, 0).UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows, func(r *sql.Rows) (TokenRow, error) {
+		var t TokenRow
+		return t, r.Scan(&t.Day, &t.Model, &t.PromptTokens, &t.OutputTokens)
+	})
+}
+
 // ActivityDay is one day's usage for the activity grid: request count,
 // token totals and the distinct categories hit that day (models plus the
 // labeled mirror endpoints, e.g. 'web search').

@@ -66,6 +66,10 @@
   .alegend{display:flex;justify-content:flex-end;align-items:center;gap:3px;font-size:10px;color:var(--dim);margin-top:10px}
   .alegend i{width:11px;height:11px;border-radius:2px;display:inline-block}
   #atip{position:fixed;display:none;background:#24292f;color:#e6edf3;border-radius:6px;padding:4px 8px;font-size:12px;pointer-events:none;z-index:50;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.5)}
+  #payg details{display:inline-block;margin-left:6px}
+  #payg summary{cursor:pointer;color:var(--dim);list-style:none}
+  #payg summary:hover{text-decoration:underline}
+  #payg td{padding:2px 8px;font-size:12px;border-bottom:none}
 </style>
 </head>
 <body>
@@ -100,6 +104,7 @@
 <section><h2>Keys</h2>
 <table id="keys"><thead><tr><th>Key</th><th>Status</th><th>Uses</th><th>Last used</th><th>Quota</th><th></th></tr></thead><tbody></tbody></table>
 <div class="dim" id="shared-countdowns"></div>
+<div class="qrow" id="payg"><span class="qlbl">PAYG</span><span class="dim">…</span></div>
 <form onsubmit="return addKey(event)">
   <input id="k-name" placeholder="Name (optional)" size="12">
   <input id="k-value" placeholder="API key value" size="40" required>
@@ -322,9 +327,29 @@ function loadActivity(){
     .catch(()=>{});
 }
 
+// PAYG equivalent line: what the month's traffic would have cost at
+// OpenRouter list prices. Rendered from every snapshot push (stats.payg).
+// Empty case stays on: fresh deploy = $0.00, never a missing block.
+function renderPayg(p){
+  const el=$('#payg'); const p2 = p||{};
+  const total = p2.month_total_usd||0;
+  let html = `<span class="qlbl">PAYG</span> $${total.toFixed(2)} this month`;
+  if(p2.prices_stale) html += ` <span class="warn">(prices stale)</span>`;
+  const rows = p2.by_model||[];
+  if(rows.length){
+    html += ` <details><summary>breakdown</summary><table>`
+      + rows.map(m=>{
+        const cost = m.mapped ? '$'+m.cost_usd.toFixed(4) : '<span class="warn">no price</span>';
+        return `<tr><td>${esc(m.model)}</td><td class="dim">${m.prompt_tokens.toLocaleString()} in</td><td class="dim">${m.output_tokens.toLocaleString()} out</td><td>${cost}</td></tr>`;
+      }).join('') + `</table></details>`;
+  }
+  el.innerHTML = html;
+}
+
 function renderStats(s){
   const cards=[['Requests',s.total],['OK',s.ok],['429',s.rate_429],['5xx',s.server_5xx],['Retries',s.retries],['Upstream Err',s.upstream_errors]];
   $('#stats-cards').innerHTML=cards.map(([l,n])=>`<div class="card"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join('');
+  renderPayg(s.payg);
   if(s.last_upstream_error){
     const t=s.last_upstream_error_at?new Date(s.last_upstream_error_at*1000).toLocaleTimeString():'';
     $('#last-upstream-err').innerHTML=`<span class="dim">${t}</span> <span class="err">${esc(s.last_upstream_error)}</span>${s.client_cancels?` <span class="dim">(client cancels: ${s.client_cancels} — not upstream)</span>`:''}`;
@@ -389,7 +414,7 @@ function load(){
   fetch('/admin/config').then(r=>r.json()).then(c=>{
     cfgCache=c;
     $('#upstream').textContent='upstream '+c.upstream;
-    $('#cfg').innerHTML=Object.entries(c).map(([k,v])=>`<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
+    $('#cfg').innerHTML=Object.entries(c).map(([k,v])=>`<tr><th>${esc(k)}</th><td>${esc(typeof v==='object'?JSON.stringify(v):v)}</td></tr>`).join('');
     $('#c-sel').value=c.key_selection||'lru';
   });
   loadActivity();
