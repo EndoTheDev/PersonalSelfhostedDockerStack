@@ -1687,10 +1687,12 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	// Retention: drop events older than 30d on every boot, so events stays
 	// small enough for the metrics queries no matter what (incident
 	// 2026-11-07: 103k never-pruned rows, 30-43s scans per /admin/metrics).
-	if n, err := srv.store.PruneEvents(30); err != nil {
-		log.Printf("warning: event retention: %v", err)
-	} else {
-		log.Printf("retention: pruned %d events older than 30d", n)
+	if srv.store != nil {
+		if n, err := srv.store.PruneEvents(30); err != nil {
+			log.Printf("warning: event retention: %v", err)
+		} else {
+			log.Printf("retention: pruned %d events older than 30d", n)
+		}
 	}
 	return srv, nil
 }
