@@ -28,6 +28,8 @@
   .ok{color:#3fb950}.warn{color:#d29922}.err{color:#f85149}.dim{color:var(--dim)}
   #log{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;height:340px;overflow-y:auto;font-size:12px}
   #log div{padding:1px 0;border-bottom:1px solid var(--logline);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mbox{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:340px;overflow-y:auto}
+  .mbox table{margin:0}
   .bar{height:6px;background:var(--rowline);border-radius:3px;overflow:hidden;display:inline-block;width:120px;vertical-align:middle;margin-right:8px}
   .bar i{display:block;height:100%;background:#3fb950}
   input,button,select{font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px}
@@ -108,7 +110,7 @@
 </section>
 
 <section><h2>Metrics</h2>
-<table id="metrics"></table>
+<div class="mbox"><table id="metrics"></table></div>
 </section>
 
 <section><h2>Config</h2>
@@ -138,8 +140,9 @@ function renderKeys(keys){
   lastKeys = keys;
   renderSharedCountdowns(keys);
   $('#keys tbody').innerHTML = keys.map(k=>{
-    const st = k.cooling?'<span class="err">cooling</span>':'<span class="ok">active</span>';
-    return `<tr><td>#${k.id}${k.name?' '+esc(k.name):''}</td><td>${st}</td><td>${k.use_count}</td><td class="dim">${fmt(k.last_used)}</td><td>${quotaBars(k, keys)}</td><td><button onclick="delKey(${k.id})">remove</button></td></tr>`;
+    const st = k.disabled?'<span class="dim">disabled</span>':(k.cooling?'<span class="err">cooling</span>':'<span class="ok">active</span>');
+    const btn = `<button onclick="toggleKey(${k.id},${k.disabled?'true':'false'})">${k.disabled?'enable':'disable'}</button>`;
+    return `<tr><td>#${k.id}${k.name?' '+esc(k.name):''}</td><td>${st}</td><td>${k.use_count}</td><td class="dim">${fmt(k.last_used)}</td><td>${quotaBars(k, keys)}</td><td>${btn} <button onclick="delKey(${k.id})">remove</button></td></tr>`;
   }).join('');
 }
 function quotaBars(k, allKeys){
@@ -348,6 +351,11 @@ const tpsOf=e=>{
   return null;
 };
 const fmtTps=v=>!v?'—':v>=100?v.toFixed(0):v>=10?v.toFixed(1):v.toFixed(2);
+// big token counts read as compacts; hover keeps the exact number (< 10K = plain number)
+const fmtTokens=v=>{const n=N(v);if(n==null)return '—';const s=n>=1e9?(n/1e9).toFixed(2)+' B':n>=1e6?(n/1e6).toFixed(1)+' M':n>=1e4?(n/1e3).toFixed(1)+' K':n.toLocaleString('en-US');return n>=1e4?`<span title="${n.toLocaleString('en-US')}">${s}</span>`:s;};
+const fmtCount=v=>{const n=N(v);return n==null?'—':n.toLocaleString('en-US');};
+const fmtMs=v=>{const n=N(v);if(n==null)return '—';const r=Math.round(n);return `<span title="${r.toLocaleString('en-US')} ms">${r>=10000?(r/1000).toFixed(1)+' s':r.toLocaleString('en-US')+' ms'}</span>`;};
+const N=v=>{if(v===null||v===undefined||v==='')return null;const n=Number(v);return Number.isFinite(n)?n:null;};
 
 function logLine(entry){
   const cls = entry.status>=500?'err':entry.status>=400?'warn':'ok';
@@ -375,6 +383,7 @@ function addKey(ev){
   return false;
 }
 function delKey(id){ if(confirm('Remove key #'+id+'?')) fetch('/admin/keys/'+id,{method:'DELETE'}).then(load); }
+function toggleKey(id,disabled){ fetch('/admin/keys/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:!disabled})}).then(load); }
 function saveCfg(ev){
   ev.preventDefault();
   const cur={...cfgCache};
@@ -395,10 +404,10 @@ function load(){
   loadActivity();
   fetch('/admin/metrics').then(r=>r.json()).then(m=>{
     const tot=m.totals||{};
-    const rows=[['Total requests',tot.requests],['Prompt tokens',tot.prompt_tokens],['Output tokens',tot.output_tokens],['Avg latency',tot.avg_latency_ms+' ms'],['Avg TPS',fmtTps(tot.avg_tps)],['Error rate',(tot.error_rate*100).toFixed(1)+'%']];
     let html='<tr><th></th><th>count</th><th>prompt</th><th>output</th><th>avg ms</th><th>tok/s</th></tr>';
-    for(const b of m.by_key||[]) html+=`<tr><td>${esc(b.key_name)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
-    for(const b of m.by_model||[]) html+=`<tr><td class="dim">${esc(b.model)}</td><td>${b.count}</td><td>${b.prompt_tokens}</td><td>${b.output_tokens}</td><td>${b.avg_latency_ms}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
+    html+=`<tr><th>totals</th><td>${fmtCount(tot.requests)}</td><td>${fmtTokens(tot.prompt_tokens)}</td><td>${fmtTokens(tot.output_tokens)}</td><td>${fmtMs(tot.avg_latency_ms)}</td><td>${fmtTps(tot.avg_tps)}</td></tr>`;
+    for(const b of m.by_key||[]) html+=`<tr><td>${esc(b.key_name)}</td><td>${fmtCount(b.count)}</td><td>${fmtTokens(b.prompt_tokens)}</td><td>${fmtTokens(b.output_tokens)}</td><td>${fmtMs(b.avg_latency_ms)}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
+    for(const b of m.by_model||[]) html+=`<tr><td class="dim">${esc(b.model)}</td><td>${fmtCount(b.count)}</td><td>${fmtTokens(b.prompt_tokens)}</td><td>${fmtTokens(b.output_tokens)}</td><td>${fmtMs(b.avg_latency_ms)}</td><td>${fmtTps(b.avg_tps)}</td></tr>`;
     $('#metrics').innerHTML=html;
   });
 }

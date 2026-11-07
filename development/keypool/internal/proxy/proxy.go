@@ -156,6 +156,7 @@ type keyState struct {
 	lastUsed  time.Time
 	coolUntil time.Time
 	useCount  int64
+	disabled  bool // excluded from rotation; set via the admin UI
 
 	// Real Ollama quota remaining (included.session/weekly.remaining_percent
 	// from /api/balance), refreshed by the background goroutine. In-memory
@@ -199,6 +200,7 @@ func newKeyPool(rows []KeyRow, store *Store) *keyPool {
 			lastUsed:  lastUsed,
 			coolUntil: cool,
 			useCount:  r.UseCount,
+			disabled:  r.Disabled,
 		}
 	}
 	return &keyPool{keys: states, store: store}
@@ -233,7 +235,7 @@ func (p *keyPool) Acquire() (string, int, error) {
 		return a.lastUsed.Before(b.lastUsed)
 	}
 	for i, ks := range p.keys {
-		if ks.coolUntil.After(now) {
+		if ks.disabled || ks.coolUntil.After(now) {
 			continue
 		}
 		if best == nil || less(ks, best) {
@@ -242,7 +244,7 @@ func (p *keyPool) Acquire() (string, int, error) {
 		}
 	}
 	if best == nil {
-		return "", -1, errors.New("all keys cooling")
+		return "", -1, errors.New("all keys cooling or disabled")
 	}
 	best.lastUsed = now
 	best.useCount++
@@ -362,6 +364,7 @@ type KeyInfo struct {
 	Name      string     `json:"name"` // display label, unique per provider ("" = unnamed)
 	Cooling   bool       `json:"cooling"`
 	CoolUntil time.Time  `json:"cool_until"`
+	Disabled   bool      `json:"disabled"` // excluded from rotation
 	UseCount  int64      `json:"use_count"`
 	LastUsed  *time.Time `json:"last_used"` // nil = never used (pre-migration keys)
 
@@ -409,6 +412,7 @@ func (p *keyPool) Snapshot() []KeyInfo {
 			Name:            ks.name,
 			Cooling:         cooling,
 			CoolUntil:       ks.coolUntil,
+			Disabled:        ks.disabled,
 			UseCount:        ks.useCount,
 			LastUsed:        lastUsed,
 			SessionRemaining: ks.sessionRemaining,
@@ -1041,13 +1045,13 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	key, keyIdx, err := t.pool().Acquire()
 	if err != nil {
-		t.record(-1, http.StatusServiceUnavailable, method, path, time.Since(start), false, "all keys cooling", baseMetrics)
+		t.record(-1, http.StatusServiceUnavailable, method, path, time.Since(start), false, "all keys cooling or disabled", baseMetrics)
 		t.srv.notify()
 		return &http.Response{
 			StatusCode: http.StatusServiceUnavailable,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(
-				`{"error":"all keys cooling"}`)),
+				`{"error":"all keys cooling or disabled"}`)),
 		}, nil
 	}
 
@@ -2146,7 +2150,8 @@ func envDurOr(key string, def time.Duration) time.Duration {
 // /admin/keys       GET    — list keys for ?provider_id= (default: first)
 // /admin/keys       POST   — add key {provider_id, plaintext, name}
 // /admin/keys/{id}  DELETE — remove key
-// /admin/keys/{id}  PATCH  — rename key {name}
+// /admin/keys/{id}  PATCH  — rename key {name} and/or toggle rotation
+//                          {disabled: bool}; either field may be omitted
 // /admin/events     GET    — recent events ?limit= (default 100, newest first)
 // /admin/compression GET   — compression config
 // /admin/compression PUT   — update compression config
@@ -2298,14 +2303,27 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodPatch:
 			var body struct {
-				Name string `json:"name"`
+				Name     string `json:"name"`
+				Disabled *bool  `json:"disabled"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeErr(w, http.StatusBadRequest, err)
 				return
 			}
-			if err := s.store.RenameKey(id, body.Name); err != nil {
-				writeKeyNameErr(w, err)
+			if body.Disabled != nil {
+				if err := s.store.SetKeyDisabled(id, *body.Disabled); err != nil {
+					writeErr(w, http.StatusInternalServerError, err)
+					return
+				}
+			}
+			if body.Name != "" {
+				if err := s.store.RenameKey(id, body.Name); err != nil {
+					writeKeyNameErr(w, err)
+					return
+				}
+			}
+			if body.Disabled == nil && body.Name == "" {
+				http.Error(w, `{"error":"name or disabled required"}`, http.StatusBadRequest)
 				return
 			}
 			_ = s.ReloadPool()

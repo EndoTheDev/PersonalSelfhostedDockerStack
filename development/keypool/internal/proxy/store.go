@@ -35,6 +35,7 @@ type KeyRow struct {
 	CoolUntil  *time.Time `json:"cool_until"`        // nil = available
 	LastUsed   *time.Time `json:"last_used"`         // nil = never used
 	AddedAt    time.Time `json:"added_at"`
+	Disabled   bool      `json:"disabled"`           // true = excluded from rotation
 }
 
 // Event is one row in the request log.
@@ -190,6 +191,13 @@ CREATE TABLE IF NOT EXISTS settings (
 			return err
 		}
 	}
+	// Rotation toggle — disabled keys stay in the DB (quota data intact)
+	// but Acquire skips them.
+	if _, err := s.db.Exec(`ALTER TABLE keys ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !isDupColErr(err) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -261,7 +269,7 @@ func (s *Store) FirstProviderID() (int64, error) {
 // add/remove. The dashboard should NOT call this — it leaks plaintext.
 func (s *Store) ListKeys(providerID int64) ([]KeyRow, error) {
 	rows, err := s.db.Query(
-		`SELECT id, provider_id, name, ciphertext, nonce, use_count, cool_until, last_used, added_at
+		`SELECT id, provider_id, name, ciphertext, nonce, use_count, cool_until, last_used, added_at, disabled
 		 FROM keys WHERE provider_id = ? ORDER BY id`, providerID)
 	if err != nil {
 		return nil, err
@@ -283,9 +291,11 @@ func (s *Store) scanKey(r scanner) (KeyRow, error) {
 	var ct, nonce []byte
 	var coolUntil, lastUsed sql.NullInt64
 	var addedAt int64
-	if err := r.Scan(&k.ID, &k.ProviderID, &k.Name, &ct, &nonce, &k.UseCount, &coolUntil, &lastUsed, &addedAt); err != nil {
+	var disabled int64
+	if err := r.Scan(&k.ID, &k.ProviderID, &k.Name, &ct, &nonce, &k.UseCount, &coolUntil, &lastUsed, &addedAt, &disabled); err != nil {
 		return k, err
 	}
+	k.Disabled = disabled != 0
 	plain, err := Decrypt(s.masterKey, ct, nonce)
 	if err != nil {
 		return k, fmt.Errorf("decrypt key id=%d: %w", k.ID, err)
@@ -307,7 +317,7 @@ func (s *Store) scanKey(r scanner) (KeyRow, error) {
 // key-test endpoint to send a probe request with the key's bearer token.
 func (s *Store) GetKey(id int64) (KeyRow, error) {
 	row := s.db.QueryRow(
-		`SELECT id, provider_id, name, ciphertext, nonce, use_count, cool_until, last_used, added_at
+		`SELECT id, provider_id, name, ciphertext, nonce, use_count, cool_until, last_used, added_at, disabled
 		 FROM keys WHERE id = ?`, id)
 	return s.scanKey(row)
 }
@@ -382,6 +392,17 @@ func (s *Store) RenameKey(id int64, name string) error {
 	if err != nil && isUniqueErr(err) {
 		return ErrKeyNameTaken
 	}
+	return err
+}
+
+// SetKeyDisabled toggles a key in or out of the rotation. Disabled keys stay
+// in the store with quota data intact; Acquire skips them.
+func (s *Store) SetKeyDisabled(id int64, disabled bool) error {
+	v := 0
+	if disabled {
+		v = 1
+	}
+	_, err := s.db.Exec(`UPDATE keys SET disabled = ? WHERE id = ?`, v, id)
 	return err
 }
 
