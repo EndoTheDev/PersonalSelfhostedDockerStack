@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS settings (
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
+	// Index on events.ts — every metrics/activity query filters on it.
+	// Incident 2026-11-07: 103k unindexed rows made /admin/metrics
+	// full-table-scan for 30-43s per call (IF NOT EXISTS: no-op on the
+	// live store, where the index already exists).
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)`); err != nil {
+		return err
+	}
 	// ponytail: ceiling — try/ignore works because we add columns once and
 	// never rename/drop. If migrations get complex, add a schema_version table.
 	if _, err := s.db.Exec(`ALTER TABLE keys ADD COLUMN name TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -663,7 +670,10 @@ type CompressionTotals struct {
 // the scan callback handles the per-type field mapping.
 func scanRows[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) ([]T, error) {
 	defer rows.Close()
-	var out []T
+	// Start non-nil: an empty result must serialize as [] not null. Caught
+	// on the 2026-11-07 metrics fix — a zero-event window returned
+	// "statuses": null, breaking the dashboard's array handling.
+	out := []T{}
 	for rows.Next() {
 		v, err := scan(rows)
 		if err != nil {
@@ -688,6 +698,19 @@ func avgTPSExpr(prefix string) string {
 	   WHEN ` + prefix + `stream_ms > 0 THEN ` + prefix + `output_tokens / (` + prefix + `stream_ms / 1000.0)
 	   WHEN ` + prefix + `eval_duration > 0 THEN ` + prefix + `output_tokens / (` + prefix + `eval_duration / 1000000000.0)
 	   ELSE NULL END), 0)`
+}
+
+// PruneEvents deletes events older than days (retention), so the events
+// table cannot grow unbounded (~600 rows/day at current traffic; 30d keeps
+// it well under 20k rows). Returns the number of deleted rows.
+func (s *Store) PruneEvents(days int) (int64, error) {
+	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+	res, err := s.db.Exec(`DELETE FROM events WHERE ts < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // Metrics returns aggregated event data for the metrics dashboard. hours
