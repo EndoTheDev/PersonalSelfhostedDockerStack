@@ -1684,6 +1684,16 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	if err := srv.hydrateStats(); err != nil {
 		log.Printf("warning: hydrate stats: %v (starting with zero counters)", err)
 	}
+	// Retention: drop events older than 30d on every boot, so events stays
+	// small enough for the metrics queries no matter what (incident
+	// 2026-11-07: 103k never-pruned rows, 30-43s scans per /admin/metrics).
+	if srv.store != nil {
+		if n, err := srv.store.PruneEvents(30); err != nil {
+			log.Printf("warning: event retention: %v", err)
+		} else {
+			log.Printf("retention: pruned %d events older than 30d", n)
+		}
+	}
 	return srv, nil
 }
 
@@ -2155,7 +2165,8 @@ func envDurOr(key string, def time.Duration) time.Duration {
 // /admin/events     GET    — recent events ?limit= (default 100, newest first)
 // /admin/compression GET   — compression config
 // /admin/compression PUT   — update compression config
-// /admin/metrics    GET    — aggregated metrics ?hours= (default 0=all-time)
+// /admin/metrics    GET    — aggregated metrics ?hours= (default = 7 days;
+//                          absent and 0 both map to the default)
 // /admin/activity   GET    — per-day activity grid data: ?days= (default 365)
 //                           or ?month=YYYY-MM (month grid + month total)
 //
@@ -2362,9 +2373,14 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w)
 			return
 		}
-		hours := 0
+		// Window default: absent ?hours= AND hours=0 both map to 7 days
+		// (168h). An all-time window full-scans events — incident
+		// 2026-11-07: 30-43s scans piled 20 deep and wedged the proxy.
+		// Explicit hours > 0 unchanged.
+		const metricsDefaultHours = 168
+		hours := metricsDefaultHours
 		if v := r.URL.Query().Get("hours"); v != "" {
-			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 				hours = int(n)
 			}
 		}
