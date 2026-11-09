@@ -63,7 +63,8 @@ type Config struct {
 	Timeout      Duration          `json:"timeout"`      // streaming idle timeout; 0 disables
 	Port         string            `json:"port"`
 	KeySelection string            `json:"key_selection"` // "lru" (default) or "least_used"
-	PAYGModels   map[string]string `json:"payg_models"`   // exact ollama model name → OpenRouter slug (PAYG cost)
+	PAYGModels   map[string]string    `json:"payg_models"`   // exact ollama model name → OpenRouter slug (fallback price source)
+	PAYGPrices   map[string]PAYGPrice `json:"payg_prices"`   // USD per million, written by hand; wins over the catalog
 	MasterKey    []byte            `json:"-"`
 }
 
@@ -140,6 +141,7 @@ func LoadConfigFromEnv(envPath string) (Config, error) {
 		Timeout:    Duration(envDurOr("ALLOCATED_TIMEOUT", 60*time.Second)),
 		Port:       envOr("ALLOCATED_PORT", "11435"),
 		PAYGModels: seedPaygModels(),
+		PAYGPrices: seedPaygPrices(),
 	}
 	mk, err := DecodeMasterKey(os.Getenv("ALLOCATED_MASTER_KEY"))
 	if err != nil {
@@ -967,6 +969,7 @@ func (t *retryTransport) record(keyIdx, status int, method, path string, latency
 			ErrorMsg:           errMsg,
 			Model:              m.Model,
 			PromptTokens:       m.PromptTokens,
+			CachedTokens:       m.PromptCachedTokens,
 			OutputTokens:       m.OutputTokens,
 			TotalDuration:      m.TotalDuration,
 			LoadDuration:       m.LoadDuration,
@@ -1309,6 +1312,7 @@ func readErrorMessage(resp *http.Response) string {
 type tokenMetrics struct {
 	Model              string
 	PromptTokens       int
+	PromptCachedTokens int // subset of PromptTokens served from the prompt cache
 	OutputTokens       int
 	TotalDuration      int64 // nanoseconds
 	LoadDuration       int64
@@ -1325,9 +1329,10 @@ type tokenMetrics struct {
 // (streaming). Done is only checked by processLine; readTokenMetrics uses
 // PromptEvalCount/EvalCount > 0 as its signal.
 type ollamaMetrics struct {
-	Done               bool  `json:"done"`
-	PromptEvalCount    int   `json:"prompt_eval_count"`
-	EvalCount          int   `json:"eval_count"`
+	Done                  bool `json:"done"`
+	PromptEvalCount       int  `json:"prompt_eval_count"`
+	PromptEvalCachedCount int  `json:"prompt_eval_cached_count"`
+	EvalCount             int  `json:"eval_count"`
 	TotalDuration      int64 `json:"total_duration"`
 	LoadDuration       int64 `json:"load_duration"`
 	PromptEvalDuration int64 `json:"prompt_eval_duration"`
@@ -1340,6 +1345,11 @@ type openaiUsage struct {
 	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
+		// ollama surfaces its prompt cache through the OpenAI shape as
+		// prompt_tokens_details.cached_tokens (verified live on /v1).
+		PromptTokensDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -1387,6 +1397,7 @@ func readTokenMetrics(resp *http.Response, model string) tokenMetrics {
 // Shared by readTokenMetrics (non-streaming) and processLine (streaming).
 func (m *tokenMetrics) applyOllama(o ollamaMetrics) {
 	m.PromptTokens = o.PromptEvalCount
+	m.PromptCachedTokens = o.PromptEvalCachedCount
 	m.OutputTokens = o.EvalCount
 	m.TotalDuration = o.TotalDuration
 	m.LoadDuration = o.LoadDuration
@@ -1398,6 +1409,7 @@ func (m *tokenMetrics) applyOllama(o ollamaMetrics) {
 // (OpenAI responses don't include them).
 func (m *tokenMetrics) applyOpenAI(u openaiUsage) {
 	m.PromptTokens = u.Usage.PromptTokens
+	m.PromptCachedTokens = u.Usage.PromptTokensDetails.CachedTokens
 	m.OutputTokens = u.Usage.CompletionTokens
 }
 
@@ -1413,21 +1425,24 @@ type anthropicUsage struct {
 	// Usage: non-streaming top level; message_delta (streaming messages);
 	// "usage" also carries output_tokens in message_start (usually 0).
 	Usage struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens          int `json:"input_tokens"`
+		OutputTokens         int `json:"output_tokens"`
+		CacheReadInputTokens int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 	// Message: message_start's snapshot of the message so far.
 	Message struct {
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	} `json:"message"`
 	// Response: response.completed's finished response (streaming responses).
 	Response struct {
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	} `json:"response"`
 }
@@ -1453,6 +1468,17 @@ func (m *tokenMetrics) applyAnthropic(a anthropicUsage) {
 	}
 	if a.Response.Usage.OutputTokens > 0 {
 		m.OutputTokens = a.Response.Usage.OutputTokens
+	}
+	// Anthropic counts cache reads OUTSIDE input_tokens, so the prompt is both
+	// and the cached part is the read. ponytail: ceiling - we cannot tell an
+	// ollama-proxied anthropic body from a strict one, so this takes the
+	// strict reading; priced traffic on /v1/messages is small.
+	for _, c := range []int{a.Usage.CacheReadInputTokens, a.Message.Usage.CacheReadInputTokens, a.Response.Usage.CacheReadInputTokens} {
+		if c > 0 {
+			m.PromptCachedTokens = c
+			m.PromptTokens += c
+			break
+		}
 	}
 }
 
@@ -1657,9 +1683,12 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 				if sc.PAYGModels != nil {
 					cfg.PAYGModels = sc.PAYGModels
 				}
+				if sc.PAYGPrices != nil {
+					cfg.PAYGPrices = sc.PAYGPrices
+				}
 			}
 		} else {
-			seed := Config{Upstream: cfg.Upstream, Cooldown: cfg.Cooldown, Timeout: cfg.Timeout, Port: cfg.Port, KeySelection: "", PAYGModels: seedPaygModels()}
+			seed := Config{Upstream: cfg.Upstream, Cooldown: cfg.Cooldown, Timeout: cfg.Timeout, Port: cfg.Port, KeySelection: "", PAYGModels: seedPaygModels(), PAYGPrices: seedPaygPrices()}
 			if b, err := json.Marshal(seed); err == nil {
 				_ = store.SetSetting("config", string(b))
 			}
@@ -1804,6 +1833,9 @@ func (s *Server) ReloadConfig() {
 	// Pre-PAYG store blobs carry no map — keep the current one.
 	if sc.PAYGModels != nil {
 		s.cfg.PAYGModels = sc.PAYGModels
+	}
+	if sc.PAYGPrices != nil {
+		s.cfg.PAYGPrices = sc.PAYGPrices
 	}
 	if u, err := url.Parse(sc.Upstream); err == nil {
 		s.upstreamURL = u
@@ -2015,7 +2047,7 @@ func (s *Server) inFlightSnapshot() []InFlightEntry {
 // pushes the updated snapshot to the dashboard.
 func (s *Server) updateEntryMetrics(eventID int64, entryTime time.Time, m tokenMetrics) {
 	if s.store != nil && eventID > 0 {
-		_ = s.store.UpdateEventMetrics(eventID, m.Model, m.PromptTokens, m.OutputTokens,
+		_ = s.store.UpdateEventMetrics(eventID, m.Model, m.PromptTokens, m.PromptCachedTokens, m.OutputTokens,
 			m.TotalDuration, m.LoadDuration, m.PromptEvalDuration, m.EvalDuration, m.StreamMs)
 	}
 	// Backfill tokens_saved in the ring buffer and atomic counter for

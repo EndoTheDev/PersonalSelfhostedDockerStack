@@ -289,10 +289,11 @@ function renderPayg(p){
   // Header line holds the amount and the toggle; the table sits below it and
   // runs flush left, instead of flowing inline beside the text.
   let html = rows.length
-    ? `<details><summary class="qrow">${head}<span class="paygword">breakdown</span></summary>`
+    ? `<details><summary class="qrow" title="ollama published list prices; cached input priced at the cache rate">${head}<span class="paygword">breakdown</span></summary>`
       + `<div class="mbox"><table>` + rows.map(m=>{
           const cost = m.mapped ? '$'+m.cost_usd.toFixed(4) : '<span class="warn">no price</span>';
-          return `<tr><td>${esc(m.model)}</td><td class="dim">${m.prompt_tokens.toLocaleString()} in</td><td class="dim">${m.output_tokens.toLocaleString()} out</td><td>${cost}</td></tr>`;
+          const pct = m.prompt_tokens>0 ? Math.round((m.cached_tokens||0)/m.prompt_tokens*100) : 0;
+          return `<tr><td>${esc(m.model)}</td><td class="dim">${m.prompt_tokens.toLocaleString()} in${pct?' ('+pct+'% cached)':''}</td><td class="dim">${m.output_tokens.toLocaleString()} out</td><td>${cost}</td></tr>`;
         }).join('') + `</table></div></details>`
     : `<div class="qrow">${head}</div>`;
   el.innerHTML = html;

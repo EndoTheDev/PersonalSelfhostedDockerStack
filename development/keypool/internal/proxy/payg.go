@@ -33,10 +33,59 @@ const priceFetchTimeout = 30 * time.Second
 // aggregate is far too slow (~140ms) to run per snapshot.
 const paygRefreshEvery = 60 * time.Second
 
-// modelPrice is USD per token for one OpenRouter slug.
+// modelPrice is USD per TOKEN, the unit the cost maths runs in.
 type modelPrice struct {
-	InUSD  float64
-	OutUSD float64
+	InUSD     float64
+	CachedUSD float64 // 0 = no cache rate published: cached input is billed at InUSD, never silently discounted
+	OutUSD    float64
+	Slug      string // OpenRouter slug this came from; empty when the price is set by hand
+}
+
+// PAYGPrice is one model's list price in USD per MILLION tokens, the unit
+// providers publish in. Config-facing; converted to per-token internally.
+type PAYGPrice struct {
+	In     float64 `json:"in"`
+	Cached float64 `json:"cached"`
+	Out    float64 `json:"out"`
+}
+
+func (p PAYGPrice) perToken() modelPrice {
+	return modelPrice{InUSD: p.In / 1e6, CachedUSD: p.Cached / 1e6, OutUSD: p.Out / 1e6}
+}
+
+// seedPaygPrices is the shipped price list, taken from the provider that
+// actually serves this traffic: ollama.com/library/<model> publishes an exact
+// per-million card, and it matches Z.ai's official API rate. Do NOT seed from
+// a marketplace catalog headline - OpenRouter's catalog price is the cheapest
+// of ~36 provider routes, which understated this traffic by 17x.
+// Verified 2026-11-09.
+func seedPaygPrices() map[string]PAYGPrice {
+	return map[string]PAYGPrice{
+		"glm-5.3":             {In: 1.40, Cached: 0.26, Out: 4.40},
+		"glm-5.3-flash":       {In: 0.15, Cached: 0.03, Out: 0.50},
+		"deepseek-v4.1-flash": {In: 0.30, Cached: 0.006, Out: 1.20},
+		"kimi-k3":             {In: 3.00, Cached: 0.30, Out: 15.00},
+	}
+}
+
+// resolvePrices builds one price per model NAME. Hand-set prices win: they
+// name the provider the traffic goes to. The slug map x catalog is the
+// fallback for everything else, and a fallback it should stay.
+func resolvePrices(explicit map[string]PAYGPrice, modelMap map[string]string, catalog map[string]modelPrice) map[string]modelPrice {
+	out := make(map[string]modelPrice, len(explicit)+len(modelMap))
+	for model, p := range explicit {
+		out[model] = p.perToken()
+	}
+	for model, slug := range modelMap {
+		if _, ok := out[model]; ok {
+			continue
+		}
+		if p, ok := catalog[slug]; ok {
+			p.Slug = slug
+			out[model] = p
+		}
+	}
+	return out
 }
 
 // priceTable holds the parsed catalog in memory. Refreshes overwrite the
@@ -147,9 +196,10 @@ func seedPaygModels() map[string]string {
 // PAYGModelCost is one per-model cost row in the /stats snapshot.
 type PAYGModelCost struct {
 	Model        string  `json:"model"`
-	Slug         string  `json:"slug,omitempty"` // empty = unmapped
+	Slug         string  `json:"slug,omitempty"` // empty = priced by hand, or unmapped
 	Mapped       bool    `json:"mapped"`
 	PromptTokens int64   `json:"prompt_tokens"`
+	CachedTokens int64   `json:"cached_tokens"` // of PromptTokens
 	OutputTokens int64   `json:"output_tokens"`
 	CostUSD      float64 `json:"cost_usd"` // 0 for unmapped models
 }
@@ -177,14 +227,35 @@ type TokenRow struct {
 	Day          string
 	Model        string
 	PromptTokens int64
+	CachedTokens int64 // of PromptTokens, served from the prompt cache
 	OutputTokens int64
+}
+
+// cost prices one row: the uncached remainder at the input rate, the cached
+// part at the cache rate. Clamped so a row can never discount more input than
+// it has - the anthropic shape reports cache reads outside input_tokens.
+func (r TokenRow) cost(p modelPrice) float64 {
+	cached := r.CachedTokens
+	if cached > r.PromptTokens || cached < 0 {
+		// Inconsistent row (cache reads counted outside the prompt, or a
+		// negative): do not guess a discount. Full input rate is the honest
+		// answer, and the only one that cannot overstate what was saved.
+		cached = 0
+	}
+	cachedRate := p.CachedUSD
+	if cachedRate <= 0 {
+		cachedRate = p.InUSD
+	}
+	return float64(r.PromptTokens-cached)*p.InUSD +
+		float64(cached)*cachedRate +
+		float64(r.OutputTokens)*p.OutUSD
 }
 
 // computePAYG multiplies month-scoped token sums by the price table. Pure
 // function — store fetch and price/map plumbing stay at the callers.
 // A mapped model without a known price (stale/empty table) renders
 // unmapped-for-now: costs stay 0 rather than guessed.
-func computePAYG(month time.Time, rows []TokenRow, modelMap map[string]string, prices map[string]modelPrice) PAYGBreakdown {
+func computePAYG(month time.Time, rows []TokenRow, prices map[string]modelPrice) PAYGBreakdown {
 	out := PAYGBreakdown{
 		Month:   month.Format("2006-01"),
 		ByModel: []PAYGModelCost{},
@@ -203,22 +274,21 @@ func computePAYG(month time.Time, rows []TokenRow, modelMap map[string]string, p
 		}
 		entry := &out.ByModel[i]
 		entry.PromptTokens += r.PromptTokens
+		entry.CachedTokens += r.CachedTokens
 		entry.OutputTokens += r.OutputTokens
-		if slug, mapped := modelMap[r.Model]; mapped {
-			entry.Slug = slug
+		if p, priced := prices[r.Model]; priced {
+			entry.Slug = p.Slug
 			entry.Mapped = true
-			if p, priced := prices[slug]; priced {
-				cost := float64(r.PromptTokens)*p.InUSD + float64(r.OutputTokens)*p.OutUSD
-				entry.CostUSD += cost
-				out.MonthTotalUSD += cost
-				j, seen := dayIdx[r.Day]
-				if !seen {
-					j = len(out.ByDay)
-					dayIdx[r.Day] = j
-					out.ByDay = append(out.ByDay, PAYGDayCost{Day: r.Day})
-				}
-				out.ByDay[j].CostUSD += cost
+			cost := r.cost(p)
+			entry.CostUSD += cost
+			out.MonthTotalUSD += cost
+			j, seen := dayIdx[r.Day]
+			if !seen {
+				j = len(out.ByDay)
+				dayIdx[r.Day] = j
+				out.ByDay = append(out.ByDay, PAYGDayCost{Day: r.Day})
 			}
+			out.ByDay[j].CostUSD += cost
 		}
 	}
 	// Deterministic breakdown: biggest cost first, token-volume tiebreak.
@@ -287,9 +357,13 @@ func (s *Server) paygCompute() PAYGBreakdown {
 	}
 	s.cfgMu.RLock()
 	modelMap := s.cfg.PAYGModels
+	explicit := s.cfg.PAYGPrices
 	s.cfgMu.RUnlock()
 	if modelMap == nil {
 		modelMap = seedPaygModels()
+	}
+	if explicit == nil {
+		explicit = seedPaygPrices()
 	}
 	if s.prices == nil {
 		out.PricesStale = true
@@ -311,7 +385,7 @@ func (s *Server) paygCompute() PAYGBreakdown {
 		prices[slug] = p
 	}
 	s.prices.mu.RUnlock()
-	return computePAYG(now, rows, modelMap, prices)
+	return computePAYG(now, rows, resolvePrices(explicit, modelMap, prices))
 }
 
 // paygLoop computes once at startup, then every paygRefreshEvery.
