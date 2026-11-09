@@ -58,12 +58,13 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 // first run, then the store is the source of truth. MasterKey is env-only
 // (it decrypts the store — chicken/egg) and excluded from JSON.
 type Config struct {
-	Upstream     string   `json:"upstream"`
-	Cooldown     Duration `json:"cooldown"`
-	Timeout      Duration `json:"timeout"` // streaming idle timeout; 0 disables
-	Port         string   `json:"port"`
-	KeySelection string   `json:"key_selection"` // "lru" (default) or "least_used"
-	MasterKey    []byte   `json:"-"`
+	Upstream     string            `json:"upstream"`
+	Cooldown     Duration          `json:"cooldown"`
+	Timeout      Duration          `json:"timeout"`      // streaming idle timeout; 0 disables
+	Port         string            `json:"port"`
+	KeySelection string            `json:"key_selection"` // "lru" (default) or "least_used"
+	PAYGModels   map[string]string `json:"payg_models"`   // exact ollama model name → OpenRouter slug (PAYG cost)
+	MasterKey    []byte            `json:"-"`
 }
 
 // LoadEnv reads a .env file (KEY=VALUE lines) into the process environment.
@@ -134,10 +135,11 @@ func FindEnvUp() string {
 func LoadConfigFromEnv(envPath string) (Config, error) {
 	LoadEnv(envPath)
 	c := Config{
-		Upstream: envOr("ALLOCATED_UPSTREAM", "https://ollama.com"),
-		Cooldown: Duration(envDurOr("ALLOCATED_COOLDOWN", 60*time.Second)),
-		Timeout:  Duration(envDurOr("ALLOCATED_TIMEOUT", 60*time.Second)),
-		Port:     envOr("ALLOCATED_PORT", "11435"),
+		Upstream:   envOr("ALLOCATED_UPSTREAM", "https://ollama.com"),
+		Cooldown:   Duration(envDurOr("ALLOCATED_COOLDOWN", 60*time.Second)),
+		Timeout:    Duration(envDurOr("ALLOCATED_TIMEOUT", 60*time.Second)),
+		Port:       envOr("ALLOCATED_PORT", "11435"),
+		PAYGModels: seedPaygModels(),
 	}
 	mk, err := DecodeMasterKey(os.Getenv("ALLOCATED_MASTER_KEY"))
 	if err != nil {
@@ -780,6 +782,8 @@ type StatsSnapshot struct {
 	TokensSaved    int64 `json:"tokens_saved"`
 	UpstreamErrors int64 `json:"upstream_errors"`
 	ClientCancels  int64 `json:"client_cancels"`
+	// PAYG cost counter (OpenRouter prices × event log tokens).
+	PAYG PAYGBreakdown `json:"payg"`
 	// Last upstream network error (empty string if none yet) + unix seconds.
 	LastUpstreamError   string  `json:"last_upstream_error"`
 	LastUpstreamErrorAt float64 `json:"last_upstream_error_at"` // 0 = never
@@ -1615,6 +1619,8 @@ type Server struct {
 	startTime    time.Time
 	compMu       sync.RWMutex
 	compression  CompressionSettings
+	prices       *priceTable // OpenRouter PAYG prices; nil = never initialized
+	payg         *paygCache  // cached PAYG block; recomputed off the request path
 
 	// UIHandler, if set, serves the embedded admin UI under /ui/.
 	UIHandler http.Handler
@@ -1638,11 +1644,17 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 			if json.Unmarshal([]byte(val), &sc) == nil {
 				cfg.Upstream = sc.Upstream
 				cfg.Cooldown = sc.Cooldown
+				cfg.Timeout = sc.Timeout
 				cfg.Port = sc.Port
 				cfg.KeySelection = sc.KeySelection
+				// Store config predating PAYG has no map — keep the seed.
+				// The map is the only non-scalar config: absent overrides.
+				if sc.PAYGModels != nil {
+					cfg.PAYGModels = sc.PAYGModels
+				}
 			}
 		} else {
-			seed := Config{Upstream: cfg.Upstream, Cooldown: cfg.Cooldown, Port: cfg.Port, KeySelection: ""}
+			seed := Config{Upstream: cfg.Upstream, Cooldown: cfg.Cooldown, Timeout: cfg.Timeout, Port: cfg.Port, KeySelection: "", PAYGModels: seedPaygModels()}
 			if b, err := json.Marshal(seed); err == nil {
 				_ = store.SetSetting("config", string(b))
 			}
@@ -1653,10 +1665,17 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 		return nil, fmt.Errorf("parse upstream: %w", err)
 	}
 	st := newStats(100)
-	srv := &Server{cfg: cfg, upstreamURL: upstream, store: store, pool: pool, st: st, startTime: time.Now()}
+	srv := &Server{cfg: cfg, upstreamURL: upstream, store: store, pool: pool, st: st, startTime: time.Now(), prices: &priceTable{}, payg: &paygCache{}}
 	srv.bc = newBroadcaster()
 	srv.compression = loadCompression(store)
 	pool.selection = cfg.KeySelection // apply initial key selection mode
+	// PAYG price refresher: catalog fetch at startup, then every 24h. Keeps
+	// the last good table on failure (stale) — costs never zero out. The
+	// blank-URL check keeps unit tests offline.
+	go refreshLoop(srv.prices)
+	// PAYG aggregate: computed here, off the request path - Snapshot() runs
+	// on every notify() (twice per proxied request) and must stay cheap.
+	go srv.paygLoop()
 	// Background usage refresher: fetch each key's real Ollama quota usage
 	// every minute so the "least_used" selection compares actual quota, not
 	// proxy request counts. ponytail: ceiling — up to 1 min stale mid-burst;
@@ -1777,6 +1796,10 @@ func (s *Server) ReloadConfig() {
 	s.cfg.Timeout = sc.Timeout
 	s.cfg.Port = sc.Port
 	s.cfg.KeySelection = sc.KeySelection
+	// Pre-PAYG store blobs carry no map — keep the current one.
+	if sc.PAYGModels != nil {
+		s.cfg.PAYGModels = sc.PAYGModels
+	}
 	if u, err := url.Parse(sc.Upstream); err == nil {
 		s.upstreamURL = u
 	}
@@ -1926,6 +1949,7 @@ func (s *Server) Snapshot() Snapshot {
 		r.Stats.LastUpstreamError = lastErr
 		r.Stats.LastUpstreamErrorAt = float64(lastAt.UnixMilli()) / 1000
 	}
+	r.Stats.PAYG = s.paygSnapshot()
 	return r
 }
 
