@@ -1703,11 +1703,13 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	if err := srv.hydrateStats(); err != nil {
 		log.Printf("warning: hydrate stats: %v (starting with zero counters)", err)
 	}
-	// Retention: drop events older than 30d on every boot, so events stays
+	// Retention: drop events older than 32d on every boot, so events stays
 	// small enough for the metrics queries no matter what (incident
 	// 2026-11-07: 103k never-pruned rows, 30-43s scans per /admin/metrics).
+	// 32d, not 30: PAYG bills "this month" from the event log, and a restart
+	// on the 31st of a month would otherwise drop day 1 before it closes.
 	if srv.store != nil {
-		if n, err := srv.store.PruneEvents(30); err != nil {
+		if n, err := srv.store.PruneEvents(32); err != nil {
 			log.Printf("warning: event retention: %v", err)
 		} else {
 			log.Printf("retention: pruned %d events older than 30d", n)
