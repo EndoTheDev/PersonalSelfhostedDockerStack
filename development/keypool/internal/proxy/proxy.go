@@ -1630,6 +1630,11 @@ type Server struct {
 // is loaded from the store's first provider (Ollama-only today). If the
 // store has no providers, the pool is empty and every request fails with
 // 503 until keys are added via the admin endpoints.
+// eventRetentionDays caps the event log every boot. 32d, not 30: PAYG bills
+// "this month" from the event log, and a restart on the 31st of a month
+// would otherwise drop day 1 before the month closes.
+const eventRetentionDays = 32
+
 func NewServer(cfg Config, store *Store) (*Server, error) {
 	pool, err := loadPool(store)
 	if err != nil {
@@ -1706,13 +1711,11 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	// Retention: drop events older than 32d on every boot, so events stays
 	// small enough for the metrics queries no matter what (incident
 	// 2026-11-07: 103k never-pruned rows, 30-43s scans per /admin/metrics).
-	// 32d, not 30: PAYG bills "this month" from the event log, and a restart
-	// on the 31st of a month would otherwise drop day 1 before it closes.
 	if srv.store != nil {
-		if n, err := srv.store.PruneEvents(32); err != nil {
+		if n, err := srv.store.PruneEvents(eventRetentionDays); err != nil {
 			log.Printf("warning: event retention: %v", err)
 		} else {
-			log.Printf("retention: pruned %d events older than 30d", n)
+			log.Printf("retention: pruned %d events older than %dd", n, eventRetentionDays)
 		}
 	}
 	return srv, nil
