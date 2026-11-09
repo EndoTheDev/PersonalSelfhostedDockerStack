@@ -51,6 +51,7 @@ type Event struct {
 	ErrorMsg      string `json:"error_msg,omitempty"`       // extracted from upstream {"error":"..."} body
 	Model         string `json:"model,omitempty"`            // model name from request body
 	PromptTokens  int    `json:"prompt_tokens,omitempty"`   // input tokens (prompt_eval_count / usage.prompt_tokens)
+	CachedTokens  int    `json:"prompt_cached_tokens,omitempty"` // of PromptTokens, how many were read from the prompt cache
 	OutputTokens  int    `json:"output_tokens,omitempty"`   // output tokens (eval_count / usage.completion_tokens)
 	TotalDuration int64  `json:"total_duration,omitempty"`  // nanoseconds (raw from Ollama)
 	LoadDuration  int64  `json:"load_duration,omitempty"`
@@ -153,6 +154,11 @@ CREATE TABLE IF NOT EXISTS settings (
 	metricCols := []string{
 		`ALTER TABLE events ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE events ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0`,
+		// Cached prompt tokens: ollama reports prompt_eval_cached_count, and
+		// cached input is billed at a fraction of the input rate. Rows written
+		// before this column existed stay 0 - a cached discount cannot be
+		// reconstructed from a number that was never recorded.
+		`ALTER TABLE events ADD COLUMN prompt_cached_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE events ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE events ADD COLUMN total_duration INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE events ADD COLUMN load_duration INTEGER NOT NULL DEFAULT 0`,
@@ -456,11 +462,11 @@ func (s *Store) InsertEvent(e Event) (int64, error) {
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO events (ts, key_id, method, path, status, latency_ms, retry, error_msg,
-		   model, prompt_tokens, output_tokens, total_duration, load_duration, prompt_eval_duration, eval_duration,
+		   model, prompt_tokens, prompt_cached_tokens, output_tokens, total_duration, load_duration, prompt_eval_duration, eval_duration,
 		   stream_ms, compressed, pre_bytes, post_bytes, tokens_saved)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.TS, keyID, e.Method, e.Path, e.Status, e.LatencyMs, e.Retry, e.ErrorMsg,
-		e.Model, e.PromptTokens, e.OutputTokens, e.TotalDuration, e.LoadDuration,
+		e.Model, e.PromptTokens, e.CachedTokens, e.OutputTokens, e.TotalDuration, e.LoadDuration,
 		e.PromptEvalDuration, e.EvalDuration, e.StreamMs,
 		compressed, e.PreBytes, e.PostBytes, e.TokensSaved)
 	if err != nil {
@@ -473,13 +479,13 @@ func (s *Store) InsertEvent(e Event) (int64, error) {
 // the stream completes and the final chunk (with done:true + durations) has
 // been observed by the metricReader. Also computes tokens_saved from the
 // byte ratio when compression was applied.
-func (s *Store) UpdateEventMetrics(id int64, model string, promptTokens, outputTokens int, totalDuration, loadDuration, promptEvalDuration, evalDuration, streamMs int64) error {
+func (s *Store) UpdateEventMetrics(id int64, model string, promptTokens, cachedTokens, outputTokens int, totalDuration, loadDuration, promptEvalDuration, evalDuration, streamMs int64) error {
 	_, err := s.db.Exec(
-		`UPDATE events SET model = ?, prompt_tokens = ?, output_tokens = ?,
+		`UPDATE events SET model = ?, prompt_tokens = ?, prompt_cached_tokens = ?, output_tokens = ?,
 		   total_duration = ?, load_duration = ?, prompt_eval_duration = ?, eval_duration = ?,
 		   stream_ms = ?
 		 WHERE id = ?`,
-		model, promptTokens, outputTokens, totalDuration, loadDuration,
+		model, promptTokens, cachedTokens, outputTokens, totalDuration, loadDuration,
 		promptEvalDuration, evalDuration, streamMs, id)
 	if err != nil {
 		return err
@@ -854,6 +860,7 @@ func (s *Store) MonthTokens(year, month int) ([]TokenRow, error) {
 		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
 		model,
 		COALESCE(SUM(prompt_tokens), 0),
+		COALESCE(SUM(prompt_cached_tokens), 0),
 		COALESCE(SUM(output_tokens), 0)
 		FROM events
 		WHERE ts >= ? AND ts < ? AND model != ''
@@ -864,7 +871,7 @@ func (s *Store) MonthTokens(year, month int) ([]TokenRow, error) {
 	}
 	return scanRows(rows, func(r *sql.Rows) (TokenRow, error) {
 		var t TokenRow
-		return t, r.Scan(&t.Day, &t.Model, &t.PromptTokens, &t.OutputTokens)
+		return t, r.Scan(&t.Day, &t.Model, &t.PromptTokens, &t.CachedTokens, &t.OutputTokens)
 	})
 }
 
