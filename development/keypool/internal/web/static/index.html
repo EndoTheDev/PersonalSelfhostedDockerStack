@@ -335,6 +335,14 @@ function loadActivity(){
 // Empty case stays on: fresh deploy = $0.00, never a missing block.
 function renderPayg(p){
   const el=$('#payg'); const p2 = p||{};
+  // A snapshot is pushed on every proxied request, and rewriting innerHTML
+  // rebuilds the <details> - which slams an open breakdown shut. So: skip the
+  // rewrite when the payload is unchanged, and carry the open state across it
+  // when it does change (the block only moves once a minute).
+  const sig = JSON.stringify(p2);
+  if(el.dataset.paygSig===sig) return;
+  el.dataset.paygSig=sig;
+  const wasOpen = !!(el.querySelector('details')||{}).open;
   const total = p2.month_total_usd||0;
   let html = `<span class="qlbl">PAYG</span> $${total.toFixed(2)} this month`;
   if(p2.prices_stale) html += ` <span class="warn">(prices stale)</span>`;
@@ -347,6 +355,8 @@ function renderPayg(p){
       }).join('') + `</table></details>`;
   }
   el.innerHTML = html;
+  const d=el.querySelector('details');
+  if(d && wasOpen) d.open=true;
 }
 
 function renderStats(s){
