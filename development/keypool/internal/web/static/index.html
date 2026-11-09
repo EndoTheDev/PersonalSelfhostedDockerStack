@@ -47,12 +47,6 @@
   .atitle{font-weight:700;min-width:130px;text-align:center}
   #activity-tot{margin-left:auto;font-size:12px}
   .arow{display:flex;gap:5px;align-items:flex-start}
-  /* year view: 12 month columns in GitHub calendar layout; x-scroll only a fallback */
-  .yrow{display:flex;gap:8px;flex:1;overflow-x:auto}
-  .amonth{flex:0 0 auto;cursor:pointer}
-  .amonth:hover .amlbl{text-decoration:underline}
-  .amlbl{font-size:9px;color:var(--dim);height:13px;line-height:13px;text-align:center}
-  .yawd{padding-top:16px}
   .awd{display:grid;grid-template-rows:repeat(7,11px);gap:3px;font-size:9px;color:var(--dim);text-align:right}
   .awd i{font-style:normal;line-height:11px;height:11px}
   .acells{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
@@ -68,9 +62,10 @@
   .alegend{display:flex;justify-content:flex-end;align-items:center;gap:3px;font-size:10px;color:var(--dim);margin-top:10px}
   .alegend i{width:11px;height:11px;border-radius:2px;display:inline-block}
   #atip{position:fixed;display:none;background:#24292f;color:#e6edf3;border-radius:6px;padding:4px 8px;font-size:12px;pointer-events:none;z-index:50;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.5)}
-  #payg details{display:inline-block;margin-left:6px}
-  #payg summary{cursor:pointer;color:var(--dim);list-style:none}
-  #payg summary:hover{text-decoration:underline}
+  #payg summary{list-style:none;cursor:pointer}
+  #payg summary .paygword{color:var(--dim);margin-left:4px}
+  #payg summary:hover .paygword{text-decoration:underline}
+  #payg .mbox{margin-top:8px}
   #payg td{padding:2px 8px;font-size:12px;border-bottom:none}
 </style>
 </head>
@@ -87,16 +82,11 @@
     <button class="anav" id="a-prev" onclick="shiftMonth(-1)" title="previous month">&lsaquo;</button>
     <span class="atitle" id="a-title"></span>
     <button class="anav" id="a-next" onclick="shiftMonth(1)" title="next month">&rsaquo;</button>
-    <button class="anav" id="a-all" onclick="showYear()" title="back to the year view" style="display:none">All</button>
     <span class="dim" id="activity-tot"></span>
   </div>
-  <div class="arow" id="a-month-wrap" style="display:none">
+  <div class="arow" id="a-month-wrap">
     <div class="awd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
     <div class="acells" id="activity-grid"></div>
-  </div>
-  <div class="arow" id="a-year-wrap">
-    <div class="awd yawd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
-    <div class="yrow" id="activity-year"></div>
   </div>
   <div class="alegend">Less <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> More</div>
 </div>
@@ -106,7 +96,7 @@
 <section><h2>Keys</h2>
 <table id="keys"><thead><tr><th>Key</th><th>Status</th><th>Uses</th><th>Last used</th><th>Quota</th><th></th></tr></thead><tbody></tbody></table>
 <div class="dim" id="shared-countdowns"></div>
-<div class="qrow" id="payg"><span class="qlbl">PAYG</span><span class="dim">…</span></div>
+<div id="payg"><div class="qrow"><span class="qlbl">PAYG</span><span class="dim">…</span></div></div>
 <form onsubmit="return addKey(event)">
   <input id="k-name" placeholder="Name (optional)" size="12">
   <input id="k-value" placeholder="API key value" size="40" required>
@@ -202,14 +192,12 @@ function barColor(pct){
   return '#3fb950';
 }
 
-// GitHub-style activity grid. The year calendar (12 trailing month columns)
-// is the default view; clicking a month column zooms into that calendar
-// month, the < > arrows walk months, "All" returns to the year.
-// Same visual language throughout: 7 day-rows (Sun=0…Sat=6), GitHub's
-// 5-step ramp, no frameworks. Month zoom keeps /admin/activity?month=
-// machinery; the year view reads /admin/activity?days=366.
+// GitHub-style activity grid: one calendar month, 7 day-rows (Sun=0…Sat=6),
+// GitHub's 5-step ramp, no frameworks. The < > arrows walk months over
+// /admin/activity?month=. The year view that used to live here is gone:
+// events retention is 32d, so 11 of its 12 columns could only ever be empty,
+// and its query scanned the whole table to render them.
 let aMonth=''; // displayed month, 'YYYY-MM'; '' = start at the current month
-let aYear=true; // year calendar is the default view
 
 // shared day-ramp helpers
 const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -229,18 +217,12 @@ function monthShift(iso,d){
   return `${y+Math.floor((m-1)/12)}-${String(((m-1+12)%12)+1).padStart(2,'0')}`;
 }
 function shiftMonth(d){
-  aYear=false;
   aMonth=monthShift(aMonth||curMonthIso(),d); // '' if first fetch not back yet
-  loadActivity();
-}
-function showYear(){
-  aYear=true;
   loadActivity();
 }
 
 function renderActivity(m){
   aMonth=m.month;
-  aYear=false;
   const [y,mo]=m.month.split('-').map(Number);
   const first=new Date(y,mo-1,1); first.setHours(12,0,0,0); // noon: DST-proof day math
   const nDays=new Date(y,mo,0).getDate();
@@ -248,9 +230,6 @@ function renderActivity(m){
   $('#a-title').textContent=monthLabel;
   $('#a-prev').disabled=false;
   $('#a-next').disabled=m.month>=curMonthIso();
-  $('#a-all').style.display='';
-  $('#a-month-wrap').style.display='';
-  $('#a-year-wrap').style.display='none';
   $('#activity-tot').textContent=`${m.total.toLocaleString()} requests in ${monthLabel}`;
 
   const byDate={};let max=0;
@@ -267,41 +246,8 @@ function renderActivity(m){
   $('#activity-grid').innerHTML=cells.join('');
 }
 
-// Year view: one column per calendar month, current month rightmost, built
-// from the trailing 366-day window the endpoint serves. Days before the
-// first column's month are simply not displayed.
-function renderYear(rows){
-  aYear=true;
-  $('#a-prev').disabled=true; // arrows walk months; meaningless on the year
-  $('#a-next').disabled=true;
-  $('#a-all').style.display='none';
-  $('#a-month-wrap').style.display='none';
-  $('#a-year-wrap').style.display='';
-  $('#activity-tot').textContent=`${rows.reduce((s,r)=>s+r.count,0).toLocaleString()} requests in the last 12 months`;
-
-  const byDate={};let max=0;
-  for(const r of rows){byDate[r.date]=r;if(r.count>max)max=r.count;}
-  max=Math.max(max,1);
-  const now=new Date(), months=[];
-  for(let i=0;i<12;i++)months.push(new Date(now.getFullYear(),now.getMonth()-i,1));
-  months.reverse(); // oldest first, current month rightmost
-  $('#a-title').textContent=`${months[0].toLocaleString('en',{month:'short',year:'numeric'})} – ${now.toLocaleString('en',{month:'short',year:'numeric'})}`;
-
-  $('#activity-year').innerHTML=months.map(first=>{
-    const y=first.getFullYear(),m=first.getMonth();
-    const nDays=new Date(y,m+1,0).getDate();
-    const cells=[];
-    for(let i=0;i<first.getDay();i++)cells.push('<span class="ghost"></span>');
-    for(let d=1;d<=nDays;d++){
-      const day=new Date(y,m,d); day.setHours(12,0,0,0);
-      cells.push(cell(day,byDate[iso(day)]||null,max));
-    }
-    return `<div class="amonth" data-month="${iso(first).slice(0,7)}" title="click to zoom into ${first.toLocaleString('en',{month:'long'})}"><div class="amlbl">${first.toLocaleString('en',{month:'short'})}</div><div class="acells">${cells.join('')}</div></div>`;
-  }).join('');
-}
-
-// tooltip: black rounded box following the pointer, click-to-zoom — both
-// delegated on the panel (#a-panel), which renderers never replace
+// tooltip: black rounded box following the pointer, delegated on the panel
+// (#a-panel), which renderers never replace
 const panel=$('#a-panel'), atip=$('#atip');
 function placeTip(e){
   atip.style.left=Math.max(8,Math.min(window.innerWidth-atip.offsetWidth-8,e.clientX+12))+'px';
@@ -315,18 +261,11 @@ panel.addEventListener('mousemove',e=>{
   placeTip(e);
 });
 panel.addEventListener('mouseleave',()=>atip.style.display='none');
-panel.addEventListener('click',e=>{
-  const m=e.target&&e.target.closest?e.target.closest('.amonth'):null;
-  if(!m)return;
-  aYear=false;
-  aMonth=m.dataset.month;
-  loadActivity();
-});
 
 function loadActivity(){
-  fetch(aYear?'/admin/activity?days=366':'/admin/activity?month='+(aMonth||curMonthIso()))
+  fetch('/admin/activity?month='+(aMonth||curMonthIso()))
     .then(r=>r.json())
-    .then(d=>aYear?renderYear(d||[]):renderActivity(d))
+    .then(d=>renderActivity(d))
     .catch(()=>{});
 }
 
@@ -344,16 +283,18 @@ function renderPayg(p){
   el.dataset.paygSig=sig;
   const wasOpen = !!(el.querySelector('details')||{}).open;
   const total = p2.month_total_usd||0;
-  let html = `<span class="qlbl">PAYG</span> $${total.toFixed(2)} this month`;
-  if(p2.prices_stale) html += ` <span class="warn">(prices stale)</span>`;
+  let head = `<span class="qlbl">PAYG</span> $${total.toFixed(2)} this month`;
+  if(p2.prices_stale) head += ` <span class="warn">(prices stale)</span>`;
   const rows = p2.by_model||[];
-  if(rows.length){
-    html += ` <details><summary>breakdown</summary><table>`
-      + rows.map(m=>{
-        const cost = m.mapped ? '$'+m.cost_usd.toFixed(4) : '<span class="warn">no price</span>';
-        return `<tr><td>${esc(m.model)}</td><td class="dim">${m.prompt_tokens.toLocaleString()} in</td><td class="dim">${m.output_tokens.toLocaleString()} out</td><td>${cost}</td></tr>`;
-      }).join('') + `</table></details>`;
-  }
+  // Header line holds the amount and the toggle; the table sits below it and
+  // runs flush left, instead of flowing inline beside the text.
+  let html = rows.length
+    ? `<details><summary class="qrow">${head}<span class="paygword">breakdown</span></summary>`
+      + `<div class="mbox"><table>` + rows.map(m=>{
+          const cost = m.mapped ? '$'+m.cost_usd.toFixed(4) : '<span class="warn">no price</span>';
+          return `<tr><td>${esc(m.model)}</td><td class="dim">${m.prompt_tokens.toLocaleString()} in</td><td class="dim">${m.output_tokens.toLocaleString()} out</td><td>${cost}</td></tr>`;
+        }).join('') + `</table></div></details>`
+    : `<div class="qrow">${head}</div>`;
   el.innerHTML = html;
   const d=el.querySelector('details');
   if(d && wasOpen) d.open=true;
@@ -428,14 +369,22 @@ function saveCfg(ev){
   return false;
 }
 
-function load(){
+// Fast path: /stats costs ~3ms. Polled every 5s, skipped while hidden.
+function loadFast(){
   fetch('/stats').then(r=>r.json()).then(d=>{renderKeys(d.keys||[]);renderStats(d.stats||{});});
+}
+// Config only changes when it is saved, so it is not on a timer.
+function loadCfg(){
   fetch('/admin/config').then(r=>r.json()).then(c=>{
     cfgCache=c;
     $('#upstream').textContent='upstream '+c.upstream;
     $('#cfg').innerHTML=Object.entries(c).map(([k,v])=>`<tr><th>${esc(k)}</th><td>${esc(typeof v==='object'?JSON.stringify(v):v)}</td></tr>`).join('');
     $('#c-sel').value=c.key_selection||'lru';
   });
+}
+// Slow path: metrics runs six scans and the activity grid scans the whole
+// table - ~7s of server CPU per call. Once a minute, never while hidden.
+function loadSlow(){
   loadActivity();
   fetch('/admin/metrics').then(r=>r.json()).then(m=>{
     const tot=m.totals||{};
@@ -446,6 +395,8 @@ function load(){
     $('#metrics').innerHTML=html;
   });
 }
+// After a mutation (key added/removed, config saved): cheap paths only.
+function load(){ loadCfg(); loadFast(); }
 
 function connect(){
   const es=new EventSource('/events');
@@ -453,7 +404,11 @@ function connect(){
   es.onmessage=e=>{try{onSse(e.data)}catch(err){}};
   es.onerror=()=>{$('#conn').textContent='○ reconnecting…';};
 }
-load(); setInterval(load, 5000); connect();
+load(); loadSlow(); connect();
+setInterval(()=>{ if(!document.hidden) loadFast(); }, 5000);
+setInterval(()=>{ if(!document.hidden) loadSlow(); }, 60000);
+// returning to the tab refreshes at once instead of waiting for a tick
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ loadFast(); loadSlow(); } });
 // countdown rows tick locally without waiting for the next snapshot push
 setInterval(()=>{ if(lastKeys) renderKeys(lastKeys); }, 30000);
 </script>
