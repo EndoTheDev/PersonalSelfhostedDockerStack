@@ -28,6 +28,11 @@ var openRouterModelsURL = "https://openrouter.ai/api/v1/models"
 // but not unbounded.
 const priceFetchTimeout = 30 * time.Second
 
+// paygRefreshEvery is how often the cached PAYG block is recomputed. The
+// number is a monthly cost; one minute of lag is invisible, and the
+// aggregate is far too slow (~140ms) to run per snapshot.
+const paygRefreshEvery = 60 * time.Second
+
 // modelPrice is USD per token for one OpenRouter slug.
 type modelPrice struct {
 	InUSD  float64
@@ -226,11 +231,55 @@ func computePAYG(month time.Time, rows []TokenRow, modelMap map[string]string, p
 	return out
 }
 
-// paygSnapshot builds the PAYG block for Snapshot(). ponytail: one
-// month-scoped GROUP BY per snapshot — a few ms on the live event table,
-// only on snapshots (state pushes), not per upstream response. Cache with
-// an invalidation hook if the event log ever makes this hot.
+// paygCache holds the last computed PAYG block. The aggregate is a
+// month-scoped GROUP BY over the event log, measured at ~140ms against the
+// live store. Snapshot() is rebuilt on every notify(), which fires twice per
+// proxied request - so the aggregate must never run there. paygLoop
+// recomputes it off the request path; Snapshot() serves this cache.
+type paygCache struct {
+	mu    sync.RWMutex
+	block PAYGBreakdown
+}
+
+func (c *paygCache) set(b PAYGBreakdown) {
+	c.mu.Lock()
+	c.block = b
+	c.mu.Unlock()
+}
+
+// get returns the last block and whether one has been computed yet.
+func (c *paygCache) get() (PAYGBreakdown, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.block, c.block.Month != ""
+}
+
+// emptyPAYG is the shape served before the first compute lands: $0.00, not a
+// missing block (the UI renders it, the JSON stays array-typed).
+func emptyPAYG() PAYGBreakdown {
+	return PAYGBreakdown{
+		Month:   time.Now().Format("2006-01"),
+		ByModel: []PAYGModelCost{},
+		ByDay:   []PAYGDayCost{},
+	}
+}
+
+// paygSnapshot serves the cached block. It must never touch the store: this
+// runs on the per-request path via Snapshot().
 func (s *Server) paygSnapshot() PAYGBreakdown {
+	if s.payg == nil {
+		return emptyPAYG()
+	}
+	if b, ok := s.payg.get(); ok {
+		return b
+	}
+	return emptyPAYG()
+}
+
+// paygCompute builds the PAYG block: month-scoped token sums from the event
+// log times the in-memory OpenRouter price table. Called from paygLoop only,
+// never from the request path.
+func (s *Server) paygCompute() PAYGBreakdown {
 	now := time.Now()
 	out := PAYGBreakdown{
 		Month:   now.Format("2006-01"),
@@ -263,6 +312,19 @@ func (s *Server) paygSnapshot() PAYGBreakdown {
 	}
 	s.prices.mu.RUnlock()
 	return computePAYG(now, rows, modelMap, prices)
+}
+
+// paygLoop computes once at startup, then every paygRefreshEvery.
+// ponytail: ceiling - the cost line lags real traffic by up to one tick;
+// monthly spend does not need live precision. Upgrade path: invalidate from
+// the event-insert path if a live counter is ever wanted.
+func (s *Server) paygLoop() {
+	s.payg.set(s.paygCompute())
+	ticker := time.NewTicker(paygRefreshEvery)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.payg.set(s.paygCompute())
+	}
 }
 
 // refreshLoop fetches the catalog once at startup and every 24h after.

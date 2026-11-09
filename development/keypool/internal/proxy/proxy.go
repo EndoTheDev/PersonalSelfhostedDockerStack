@@ -1616,6 +1616,7 @@ type Server struct {
 	compMu       sync.RWMutex
 	compression  CompressionSettings
 	prices       *priceTable // OpenRouter PAYG prices; nil = never initialized
+	payg         *paygCache  // cached PAYG block; recomputed off the request path
 
 	// UIHandler, if set, serves the embedded admin UI under /ui/.
 	UIHandler http.Handler
@@ -1660,7 +1661,7 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 		return nil, fmt.Errorf("parse upstream: %w", err)
 	}
 	st := newStats(100)
-	srv := &Server{cfg: cfg, upstreamURL: upstream, store: store, pool: pool, st: st, startTime: time.Now(), prices: &priceTable{}}
+	srv := &Server{cfg: cfg, upstreamURL: upstream, store: store, pool: pool, st: st, startTime: time.Now(), prices: &priceTable{}, payg: &paygCache{}}
 	srv.bc = newBroadcaster()
 	srv.compression = loadCompression(store)
 	pool.selection = cfg.KeySelection // apply initial key selection mode
@@ -1668,6 +1669,9 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	// the last good table on failure (stale) — costs never zero out. The
 	// blank-URL check keeps unit tests offline.
 	go refreshLoop(srv.prices)
+	// PAYG aggregate: computed here, off the request path - Snapshot() runs
+	// on every notify() (twice per proxied request) and must stay cheap.
+	go srv.paygLoop()
 	// Background usage refresher: fetch each key's real Ollama quota usage
 	// every minute so the "least_used" selection compares actual quota, not
 	// proxy request counts. ponytail: ceiling — up to 1 min stale mid-burst;

@@ -175,7 +175,7 @@ func TestStoreMonthTokens(t *testing.T) {
 // table renders the empty shape — $0.00, stale flag, by_model [] (not null).
 func TestPaygSnapshotEmptyShapes(t *testing.T) {
 	srv := &Server{cfg: Config{PAYGModels: seedPaygModels()}, prices: &priceTable{}}
-	out := srv.paygSnapshot()
+	out := srv.paygCompute()
 	if out.Month == "" || out.MonthTotalUSD != 0 || !out.PricesStale || out.ByModel == nil {
 		t.Fatalf("empty shape broken: %+v", out)
 	}
@@ -202,6 +202,9 @@ func TestRoundTripPricedStream(t *testing.T) {
 	resp.Body.Close()
 
 	// "glm" is unmapped in the seed map — the row must still render, cost 0.
+	// Snapshot() serves the cache now - simulate one paygLoop tick.
+	srv.payg.set(srv.paygCompute())
+
 	waitFor(t, func() bool {
 		pm := srv.Snapshot().Stats.PAYG
 		return len(pm.ByModel) == 1 && pm.ByModel[0].OutputTokens == 12 && !pm.ByModel[0].Mapped && pm.ByModel[0].CostUSD == 0
@@ -220,5 +223,29 @@ func TestRoundTripPricedStream(t *testing.T) {
 	snap := srv.Snapshot()
 	if len(snap.Stats.PAYG.ByModel) != 1 || snap.Stats.PAYG.ByModel[0].Mapped {
 		t.Fatalf("unmapped model must render with no price: %+v", snap.Stats.PAYG.ByModel)
+	}
+}
+// TestPaygSnapshotServesCache: the request path must never run the month
+// aggregate. Snapshot() is rebuilt on every notify() - twice per proxied
+// request - so it serves the cached block and touches no store at all.
+func TestPaygSnapshotServesCache(t *testing.T) {
+	srv := &Server{cfg: Config{PAYGModels: seedPaygModels()}, prices: &priceTable{}, payg: &paygCache{}}
+	srv.payg.set(PAYGBreakdown{Month: "2026-11", MonthTotalUSD: 12.5, ByModel: []PAYGModelCost{{Model: "glm-5.3", Mapped: true, CostUSD: 12.5}}})
+	got := srv.paygSnapshot()
+	if got.MonthTotalUSD != 12.5 || len(got.ByModel) != 1 || got.Month != "2026-11" {
+		t.Fatalf("cache not served: %+v", got)
+	}
+
+	// Cache miss with NO store: empty-but-shaped, no panic, no query.
+	miss := (&Server{cfg: Config{PAYGModels: seedPaygModels()}, prices: &priceTable{}, payg: &paygCache{}}).paygSnapshot()
+	if miss.Month == "" || miss.MonthTotalUSD != 0 || miss.ByModel == nil {
+		t.Fatalf("cache miss shape broken: %+v", miss)
+	}
+
+	// With a real store present, an empty cache still serves zero - the
+	// aggregate is only ever built by paygCompute from paygLoop.
+	s2 := &Server{cfg: Config{PAYGModels: seedPaygModels()}, prices: &priceTable{prices: parsePrices([]byte(priceFixture))}, payg: &paygCache{}, store: mustStore(t)}
+	if snap := s2.paygSnapshot(); snap.MonthTotalUSD != 0 {
+		t.Fatalf("snapshot walked the store: %+v", snap)
 	}
 }
