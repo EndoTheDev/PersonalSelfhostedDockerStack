@@ -789,6 +789,15 @@ type StatsSnapshot struct {
 	// Last upstream network error (empty string if none yet) + unix seconds.
 	LastUpstreamError   string  `json:"last_upstream_error"`
 	LastUpstreamErrorAt float64 `json:"last_upstream_error_at"` // 0 = never
+	// Rollup backfill progress, so the dashboard can show "building history"
+	// while a fresh deploy walks years of the event log. Both counts are days,
+	// not events: total = days the event log covers, done = days already
+	// present in `daily`. They are equal once the build finishes (and 0/0
+	// before it starts or on an empty store), which is how the UI knows to
+	// hide the indicator. Current is the day being built, "" when idle.
+	RollupDaysTotal int    `json:"rollup_days_total"`
+	RollupDaysDone  int    `json:"rollup_days_done"`
+	RollupCurrent   string `json:"rollup_current"`
 }
 
 // InFlightEntry is one currently-running request. The dashboard shows these
@@ -1648,6 +1657,12 @@ type Server struct {
 	prices       *priceTable // OpenRouter PAYG prices; nil = never initialized
 	payg         *paygCache  // cached PAYG block; recomputed off the request path
 
+	// rollup mirrors the background rollup backfill's progress for /stats.
+	rollup rollupState
+	// listenAddr is the bound address string, set once by ListenAndServe so
+	// Addr() can be read from tests without racing the bind.
+	listenAddr atomic.Value
+
 	// UIHandler, if set, serves the embedded admin UI under /ui/.
 	UIHandler http.Handler
 }
@@ -1729,23 +1744,121 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	if err := srv.hydrateStats(); err != nil {
 		log.Printf("warning: hydrate stats: %v (starting with zero counters)", err)
 	}
-	// Rollup backfill: `daily` is derived, so after a fresh deploy (or a schema
-	// change) every day the event log covers gets built once, oldest first.
-	// Instant at 32 days of data (~600 rows/day); card t_6714ee42 moves this
-	// off the boot path for multi-year stores.
-	if srv.store != nil {
-		if n, err := srv.store.BackfillRollup(); err != nil {
-			log.Printf("warning: rollup backfill: %v", err)
-		} else {
-			log.Printf("rollup: built %d days", n)
-		}
-	}
 	// PAYG aggregate: computed here, off the request path - Snapshot() runs
 	// on every notify() (twice per proxied request) and must stay cheap.
 	// paygLoop also owns the rollup writer, and it reads `daily` for the month
-	// total — so it starts after the backfill above.
+	// total. The missing-day backfill is NOT run here (it would block boot on a
+	// multi-year store): ListenAndServe starts it once the port is bound. The
+	// month total therefore fills in as the build reaches older days and is
+	// exact from the next tick after it completes.
 	go srv.paygLoop()
 	return srv, nil
+}
+
+// ---------- rollup backfill (background) ----------
+
+// rollupState is the /stats view of the background rollup build. It is a
+// progress mirror, not build state: what a restart resumes from lives in the
+// `daily` table (Store.DayBuilt). One mutex over three fields so Snapshot() -
+// called on every notify(), twice per proxied request - never runs a query.
+type rollupState struct {
+	mu      sync.RWMutex
+	total   int
+	done    int
+	current string
+}
+
+func (r *rollupState) snapshot() (total, done int, current string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.total, r.done, r.current
+}
+
+func (r *rollupState) setCounts(total, done int) {
+	r.mu.Lock()
+	r.total, r.done = total, done
+	r.mu.Unlock()
+}
+
+func (r *rollupState) setCurrent(day string) {
+	r.mu.Lock()
+	r.current = day
+	r.mu.Unlock()
+}
+
+func (r *rollupState) builtOne() {
+	r.mu.Lock()
+	r.done++
+	r.mu.Unlock()
+}
+
+// rollupDayHook, when non-nil, runs before each day the backfill builds.
+// Tests hold the build inside one day with it to prove /stats answers while
+// the backfill is still running. Never set in production.
+var rollupDayHook func(day string)
+
+// backfillRollup builds every day `daily` is missing, oldest first, one
+// transaction per day, and reports progress into s.rollup. It runs in its own
+// goroutine so a multi-year store cannot hold up the listener: 32 days was
+// instant, but 5 years is ~9.3M events and 30-60s of SQL. Three rules:
+//   - resume from the database: a day already present in `daily` is skipped,
+//     so a kill at any point costs at most the day that was mid-build
+//     (RebuildDay is idempotent - a rerun replaces it).
+//   - never fight the ticker: paygLoop's rollupRecent owns today and
+//     yesterday, so the walk stops before yesterday. Nothing here can blank a
+//     day that live traffic is still landing on.
+//   - no sleeps: SQLite takes one writer at a time and each day is its own
+//     short transaction, so the queue is already the rate limit. Sleeps would
+//     only slow the build down.
+func (s *Server) backfillRollup() {
+	days, err := s.store.DaysWithEvents()
+	if err != nil {
+		log.Printf("warning: rollup backfill: %v", err)
+		return
+	}
+	total, done, err := s.store.RollupCounts()
+	if err != nil {
+		log.Printf("warning: rollup counts: %v (assuming 0/%d built)", err, len(days))
+		total, done = len(days), 0
+	}
+	s.rollup.setCounts(total, done)
+	// The writer's two days are off limits: everything at or after yesterday.
+	owned := localDay(time.Now().AddDate(0, 0, -1))
+	built := 0
+	for _, day := range days {
+		if day >= owned { // ascending: today and anything later ends the walk
+			break
+		}
+		ok, err := s.store.DayBuilt(day)
+		if err != nil {
+			log.Printf("warning: rollup %s: %v", day, err)
+			continue
+		}
+		if ok {
+			continue
+		}
+		s.rollup.setCurrent(day)
+		if rollupDayHook != nil {
+			rollupDayHook(day)
+		}
+		if err := s.store.RebuildDay(day); err != nil {
+			log.Printf("warning: rollup %s: %v", day, err)
+			s.rollup.setCurrent("")
+			continue
+		}
+		s.rollup.builtOne()
+		built++
+	}
+	s.rollup.setCurrent("")
+	// Reconcile against the database: it is the truth, the counters a mirror.
+	finalTotal, finalDone := total, done
+	if t, d, err := s.store.RollupCounts(); err != nil {
+		log.Printf("warning: rollup counts: %v", err)
+	} else {
+		finalTotal, finalDone = t, d
+		s.rollup.setCounts(t, d)
+	}
+	log.Printf("rollup: built %d days, %d of %d days ready", built, finalDone, finalTotal)
 }
 
 // loadPool reads keys for the first provider from the store and builds a
@@ -1985,6 +2098,8 @@ func (s *Server) Snapshot() Snapshot {
 		r.Stats.LastUpstreamErrorAt = float64(lastAt.UnixMilli()) / 1000
 	}
 	r.Stats.PAYG = s.paygSnapshot()
+	// Rollup progress: read from the background job's mirror, no queries here.
+	r.Stats.RollupDaysTotal, r.Stats.RollupDaysDone, r.Stats.RollupCurrent = s.rollup.snapshot()
 	return r
 }
 
@@ -2131,14 +2246,34 @@ func (s *Server) ListenAndServe(debug bool) error {
 	s.poolMu.RLock()
 	keyCount := len(s.pool.keys)
 	s.poolMu.RUnlock()
-	log.Printf("allocate.d listening on %s, upstream=%s, keys=%d, cooldown=%s",
-		addr, cfg.Upstream, keyCount, time.Duration(cfg.Cooldown))
 	s.http = &http.Server{
 		Addr:              addr,
 		Handler:           rootHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	return s.http.ListenAndServe()
+	// Bind first, then hand the backlog to a goroutine: "listening" must be
+	// true before any rollup work starts, so /stats and /healthz answer on the
+	// first millisecond even when the build has years to walk.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	s.listenAddr.Store(ln.Addr().String())
+	log.Printf("allocate.d listening on %s, upstream=%s, keys=%d, cooldown=%s",
+		ln.Addr(), cfg.Upstream, keyCount, time.Duration(cfg.Cooldown))
+	if s.store != nil {
+		go s.backfillRollup()
+	}
+	return s.http.Serve(ln)
+}
+
+// Addr reports the address the server is actually bound to (the kernel-chosen
+// port when cfg.Port is "0", as it is in tests). Empty before ListenAndServe.
+func (s *Server) Addr() string {
+	if v, ok := s.listenAddr.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // Shutdown stops the HTTP server gracefully.
