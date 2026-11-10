@@ -1656,11 +1656,6 @@ type Server struct {
 // is loaded from the store's first provider (Ollama-only today). If the
 // store has no providers, the pool is empty and every request fails with
 // 503 until keys are added via the admin endpoints.
-// eventRetentionDays caps the event log every boot. 32d, not 30: PAYG bills
-// "this month" from the event log, and a restart on the 31st of a month
-// would otherwise drop day 1 before the month closes.
-const eventRetentionDays = 32
-
 func NewServer(cfg Config, store *Store) (*Server, error) {
 	pool, err := loadPool(store)
 	if err != nil {
@@ -1707,9 +1702,6 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	// the last good table on failure (stale) — costs never zero out. The
 	// blank-URL check keeps unit tests offline.
 	go refreshLoop(srv.prices)
-	// PAYG aggregate: computed here, off the request path - Snapshot() runs
-	// on every notify() (twice per proxied request) and must stay cheap.
-	go srv.paygLoop()
 	// Background usage refresher: fetch each key's real Ollama quota usage
 	// every minute so the "least_used" selection compares actual quota, not
 	// proxy request counts. ponytail: ceiling — up to 1 min stale mid-burst;
@@ -1737,16 +1729,22 @@ func NewServer(cfg Config, store *Store) (*Server, error) {
 	if err := srv.hydrateStats(); err != nil {
 		log.Printf("warning: hydrate stats: %v (starting with zero counters)", err)
 	}
-	// Retention: drop events older than 32d on every boot, so events stays
-	// small enough for the metrics queries no matter what (incident
-	// 2026-11-07: 103k never-pruned rows, 30-43s scans per /admin/metrics).
+	// Rollup backfill: `daily` is derived, so after a fresh deploy (or a schema
+	// change) every day the event log covers gets built once, oldest first.
+	// Instant at 32 days of data (~600 rows/day); card t_6714ee42 moves this
+	// off the boot path for multi-year stores.
 	if srv.store != nil {
-		if n, err := srv.store.PruneEvents(eventRetentionDays); err != nil {
-			log.Printf("warning: event retention: %v", err)
+		if n, err := srv.store.BackfillRollup(); err != nil {
+			log.Printf("warning: rollup backfill: %v", err)
 		} else {
-			log.Printf("retention: pruned %d events older than %dd", n, eventRetentionDays)
+			log.Printf("rollup: built %d days", n)
 		}
 	}
+	// PAYG aggregate: computed here, off the request path - Snapshot() runs
+	// on every notify() (twice per proxied request) and must stay cheap.
+	// paygLoop also owns the rollup writer, and it reads `daily` for the month
+	// total — so it starts after the backfill above.
+	go srv.paygLoop()
 	return srv, nil
 }
 

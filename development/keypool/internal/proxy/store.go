@@ -132,6 +132,36 @@ CREATE TABLE IF NOT EXISTS settings (
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)`); err != nil {
 		return err
 	}
+	// daily is the derived per-day rollup of events. Every dashboard query
+	// that used to scan the log by day reads this instead; events stays the
+	// source of truth (the rebuild is always derivable from it, see
+	// RebuildDay). Nothing in the codebase deletes rows from events.
+	if _, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS daily (
+  day           TEXT NOT NULL,             -- local date, YYYY-MM-DD
+  model         TEXT NOT NULL,             -- category label: model name, or web search/fetch
+  key_id        INTEGER NOT NULL,          -- 0 when the event has no key
+  status_class  TEXT NOT NULL,             -- 2xx, 3xx, 429, 4xx, 5xx, other
+  requests      INTEGER NOT NULL,
+  prompt_tokens INTEGER NOT NULL,
+  cached_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  latency_sum   INTEGER NOT NULL,
+  latency_n     INTEGER NOT NULL,
+  tps_sum       REAL NOT NULL,
+  tps_n         INTEGER NOT NULL,
+  -- Compression rollup: the same aggregates the metrics block reports, so a
+  -- long window does not have to fall back to scanning events for them.
+  tokens_saved             INTEGER NOT NULL DEFAULT 0,
+  compressed_requests      INTEGER NOT NULL DEFAULT 0,
+  compressed_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  pre_bytes                INTEGER NOT NULL DEFAULT 0,
+  post_bytes               INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, model, key_id, status_class));
+CREATE INDEX IF NOT EXISTS idx_daily_day ON daily(day);
+`); err != nil {
+		return err
+	}
 	// ponytail: ceiling — try/ignore works because we add columns once and
 	// never rename/drop. If migrations get complex, add a schema_version table.
 	if _, err := s.db.Exec(`ALTER TABLE keys ADD COLUMN name TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -593,6 +623,123 @@ func (s *Store) SeedIfEmpty(providerName, upstream string, envKeys []string) (in
 	return len(envKeys), nil
 }
 
+// ---------- daily rollup ----------
+
+// localDay renders t as the server-local YYYY-MM-DD that keys `daily`. Every
+// day boundary here is local midnight — the same boundary MonthTokens and the
+// activity grid use. A UTC-day key would split one local evening's traffic
+// across two rows and put the grid off by the UTC offset.
+func localDay(t time.Time) string { return t.Format("2006-01-02") }
+
+// windowMSExpr is one row's streaming window in milliseconds: the stamped
+// stream wall time when the response streamed, else ollama's native
+// eval_duration converted ns → ms (integer division, matching the column
+// units).
+const windowMSExpr = `CASE WHEN stream_ms > 0 THEN stream_ms ELSE eval_duration / 1000000 END`
+
+// tpsGuardExpr gates a row's tok/s rate on a physically possible window: a
+// 500 tok/s ceiling (output_tokens <= window_ms/2). 17% of stored rows carry
+// a 1-58ms stream window because the upstream sends the whole body at once —
+// one live row claims 2,222 output tokens in 2ms (1.1M tok/s). daily is
+// permanent, so a wrong rate must never freeze into it: such rows add nothing
+// to tps_sum/tps_n.
+const tpsGuardExpr = `output_tokens > 0 AND ` + windowMSExpr + ` > 0 AND output_tokens <= ` + windowMSExpr + ` * 0.5`
+
+// statusClassExpr buckets an event by HTTP status class. 429 keeps its own
+// class — the dashboard reports rate limiting separately from other 4xx.
+const statusClassExpr = `CASE
+	WHEN status >= 200 AND status < 300 THEN '2xx'
+	WHEN status >= 300 AND status < 400 THEN '3xx'
+	WHEN status = 429 THEN '429'
+	WHEN status >= 400 AND status < 500 THEN '4xx'
+	WHEN status >= 500 THEN '5xx'
+	ELSE 'other'
+END`
+
+// rollupDaySQL aggregates one local day of events into `daily`: one row per
+// (day, model, key_id, status_class). model is categoryExpr — the exact label
+// the usage view groups by — so by_model needs no event scan and needs no
+// path column in the rollup. latency_n counts every row (so latency_sum/
+// latency_n is AVG(latency_ms)); tps_n counts only the rows that survived the
+// plausibility guard.
+const rollupDaySQL = `INSERT INTO daily (
+	day, model, key_id, status_class, requests, prompt_tokens, cached_tokens,
+	output_tokens, latency_sum, latency_n, tps_sum, tps_n,
+	tokens_saved, compressed_requests, compressed_prompt_tokens, pre_bytes, post_bytes)
+SELECT
+	?, ` + categoryExpr + `, COALESCE(key_id, 0), ` + statusClassExpr + `,
+	COUNT(*),
+	COALESCE(SUM(prompt_tokens), 0),
+	COALESCE(SUM(prompt_cached_tokens), 0),
+	COALESCE(SUM(output_tokens), 0),
+	COALESCE(SUM(latency_ms), 0),
+	COUNT(*),
+	COALESCE(SUM(CASE WHEN ` + tpsGuardExpr + ` THEN output_tokens / (` + windowMSExpr + ` / 1000.0) ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN ` + tpsGuardExpr + ` THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(tokens_saved), 0),
+	COALESCE(SUM(CASE WHEN compressed = 1 THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN compressed = 1 THEN prompt_tokens ELSE 0 END), 0),
+	COALESCE(SUM(pre_bytes), 0),
+	COALESCE(SUM(post_bytes), 0)
+FROM events
+WHERE ts >= ? AND ts < ?
+GROUP BY 2, 3, 4`
+
+// RebuildDay recomputes one local day of `daily` from the event log. One
+// transaction per day: DELETE then the derived INSERT, so a crash mid-way
+// leaves the day absent rather than half-written, and a rerun fixes it. The
+// function is idempotent — both statements derive from events, so building the
+// same day twice leaves identical rows.
+func (s *Store) RebuildDay(day string) error {
+	start, err := time.ParseInLocation("2006-01-02", day, time.Local)
+	if err != nil {
+		return fmt.Errorf("rollup day %q: %w", day, err)
+	}
+	end := start.AddDate(0, 0, 1)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM daily WHERE day = ?`, day); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(rollupDaySQL, day, start.UnixMilli(), end.UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DaysWithEvents lists every local day the event log covers, oldest first.
+func (s *Store) DaysWithEvents() ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime') AS day
+		FROM events ORDER BY day`)
+	if err != nil {
+		return nil, err
+	}
+	return scanRows(rows, func(r *sql.Rows) (string, error) {
+		var d string
+		return d, r.Scan(&d)
+	})
+}
+
+// BackfillRollup rebuilds every day that has events, oldest first, and
+// returns how many days it built. Called once at boot: daily is derived, so a
+// fresh deploy (or a new column) needs one pass over the history it covers.
+// Idempotent — a restart just rebuilds the same days.
+func (s *Store) BackfillRollup() (int, error) {
+	days, err := s.DaysWithEvents()
+	if err != nil {
+		return 0, err
+	}
+	for i, d := range days {
+		if err := s.RebuildDay(d); err != nil {
+			return i, fmt.Errorf("rollup %s: %w", d, err)
+		}
+	}
+	return len(days), nil
+}
+
 // ---------- metrics ----------
 
 // categoryExpr is the usage-view label for an event row: chat requests
@@ -706,23 +853,55 @@ func avgTPSExpr(prefix string) string {
 	   ELSE NULL END), 0)`
 }
 
-// PruneEvents deletes events older than days (retention), so the events
-// table cannot grow unbounded (~600 rows/day at current traffic; 30d keeps
-// it well under 20k rows). Returns the number of deleted rows.
-func (s *Store) PruneEvents(days int) (int64, error) {
-	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
-	res, err := s.db.Exec(`DELETE FROM events WHERE ts < ?`, cutoff)
-	if err != nil {
-		return 0, err
+// metricsDailyMinHours is the shortest window served from `daily`. Below it
+// the dashboard wants minute (<=1h) and hourly (<=24h) buckets, which a
+// per-day table cannot produce, so the event-log query keeps those windows.
+// 0 (all-time) is served from daily: that is exactly the window whose raw
+// scan cost 10.5s per call at one year of data.
+const metricsDailyMinHours = 48
+
+// dailyWhere builds the `daily` day-window predicate for a column (pass "d.day"
+// when the query joins another table). Day granularity is the point of the
+// table: the window starts on the local day that contains now-hours, and that
+// partially-covered day is dropped rather than counted whole — so a 168h
+// window means exactly seven days plus today, the same span the event-log
+// query covered.
+func dailyWhere(hours int, col string) (string, []any) {
+	if hours <= 0 {
+		return "", nil
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	now := time.Now()
+	from := localDay(now.Add(-time.Duration(hours) * time.Hour))
+	return col + " > ? AND " + col + " <= ?", []any{from, localDay(now)}
+}
+
+// whereClause joins non-empty predicates into a WHERE clause, so one query
+// builder serves the windowed and the all-time forms.
+func whereClause(conds ...string) string {
+	parts := make([]string, 0, len(conds))
+	for _, c := range conds {
+		if c != "" {
+			parts = append(parts, c)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(parts, " AND ")
 }
 
 // Metrics returns aggregated event data for the metrics dashboard. hours
 // controls the time window for all queries (0 = all-time). Bucket size for
 // by_day adapts: minute for ≤1h, hourly for ≤24h, daily otherwise.
+//
+// Windows of metricsDailyMinHours or more are answered from `daily` (one row
+// per day/model/key/status, so cost is independent of how far back the window
+// reaches); shorter windows keep the event-log query for their sub-day
+// buckets. events remains the source of truth for both.
 func (s *Store) Metrics(hours int) (*Metrics, error) {
+	if hours == 0 || hours >= metricsDailyMinHours {
+		return s.metricsDaily(hours)
+	}
 	m := &Metrics{
 		Statuses: []MetricsStatus{},
 		ByModel:  []MetricsByModel{},
@@ -761,15 +940,7 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 		return nil, err
 	}
 
-	rows, err := s.db.Query(`SELECT
-		CASE
-		  WHEN status >= 200 AND status < 300 THEN '2xx'
-		  WHEN status >= 300 AND status < 400 THEN '3xx'
-		  WHEN status = 429 THEN '429'
-		  WHEN status >= 400 AND status < 500 THEN '4xx'
-		  WHEN status >= 500 THEN '5xx'
-		  ELSE 'other'
-		END, COUNT(*)
+	rows, err := s.db.Query(`SELECT `+statusClassExpr+`, COUNT(*)
 		FROM events WHERE ts >= ? GROUP BY 1 ORDER BY 2 DESC`, since)
 	if err != nil {
 		return nil, err
@@ -850,22 +1021,137 @@ func (s *Store) Metrics(hours int) (*Metrics, error) {
 	return m, nil
 }
 
-// MonthTokens returns month-scoped (day, model) token sums from the event
-// log — the durable request record (the PAYG card's usage_log role; the
-// events table already carries ts/model/tokens per request). Local month
+// metricsDaily answers Metrics from the `daily` rollup. Same payload as the
+// event-log path — the compression block and by_day's tokens_saved included,
+// which is why those aggregates are carried in the rollup — but the cost is
+// the number of rollup rows, not the number of requests.
+func (s *Store) metricsDaily(hours int) (*Metrics, error) {
+	m := &Metrics{
+		Statuses: []MetricsStatus{},
+		ByModel:  []MetricsByModel{},
+		ByKey:    []MetricsByKey{},
+		ByDay:    []MetricsByDay{},
+	}
+	win, winArgs := dailyWhere(hours, "day")
+
+	// Averages are ratio-of-sums: latency_sum/latency_n is exactly
+	// AVG(latency_ms), tps_sum/tps_n the mean of the guarded per-request
+	// rates. Error rate counts 429/4xx/5xx against every request, matching
+	// the events path's status >= 400.
+	if err := s.db.QueryRow(`SELECT
+		COALESCE(SUM(requests), 0),
+		COALESCE(SUM(prompt_tokens), 0),
+		COALESCE(SUM(output_tokens), 0),
+		CASE WHEN SUM(latency_n) > 0 THEN CAST(SUM(latency_sum) AS REAL) / SUM(latency_n) ELSE 0 END,
+		CASE WHEN SUM(tps_n) > 0 THEN SUM(tps_sum) / SUM(tps_n) ELSE 0 END,
+		CASE WHEN SUM(requests) > 0 THEN CAST(SUM(CASE WHEN status_class IN ('429', '4xx', '5xx') THEN requests ELSE 0 END) AS REAL) / SUM(requests) ELSE 0 END
+		FROM daily`+whereClause(win), winArgs...).Scan(
+		&m.Totals.Requests, &m.Totals.PromptTokens, &m.Totals.OutputTokens,
+		&m.Totals.AvgLatencyMs, &m.Totals.AvgTokPerSec, &m.Totals.ErrorRate,
+	); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.Query(`SELECT status_class, SUM(requests) FROM daily`+
+		whereClause(win)+` GROUP BY 1 ORDER BY 2 DESC`, winArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if m.Statuses, err = scanRows(rows, func(r *sql.Rows) (MetricsStatus, error) {
+		var st MetricsStatus
+		return st, r.Scan(&st.Label, &st.Count)
+	}); err != nil {
+		return nil, err
+	}
+
+	rows, err = s.db.Query(`SELECT model,
+		SUM(requests), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		CASE WHEN SUM(latency_n) > 0 THEN CAST(SUM(latency_sum) AS REAL) / SUM(latency_n) ELSE 0 END,
+		CASE WHEN SUM(tps_n) > 0 THEN SUM(tps_sum) / SUM(tps_n) ELSE 0 END
+		FROM daily`+whereClause(win, "model != ''")+
+		` GROUP BY model ORDER BY SUM(requests) DESC`, winArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if m.ByModel, err = scanRows(rows, func(r *sql.Rows) (MetricsByModel, error) {
+		var bm MetricsByModel
+		return bm, r.Scan(&bm.Model, &bm.Count, &bm.PromptTokens, &bm.OutputTokens, &bm.AvgLatencyMs, &bm.AvgTokPerSec)
+	}); err != nil {
+		return nil, err
+	}
+
+	keyWin, keyArgs := dailyWhere(hours, "d.day")
+	rows, err = s.db.Query(`SELECT d.key_id,
+		COALESCE(NULLIF(k.name, ''), 'key ' || d.key_id),
+		SUM(d.requests), COALESCE(SUM(d.prompt_tokens), 0), COALESCE(SUM(d.output_tokens), 0),
+		CASE WHEN SUM(d.latency_n) > 0 THEN CAST(SUM(d.latency_sum) AS REAL) / SUM(d.latency_n) ELSE 0 END,
+		CASE WHEN SUM(d.tps_n) > 0 THEN SUM(d.tps_sum) / SUM(d.tps_n) ELSE 0 END
+		FROM daily d LEFT JOIN keys k ON d.key_id = k.id`+
+		whereClause(keyWin, "d.key_id != 0")+
+		` GROUP BY d.key_id ORDER BY SUM(d.requests) DESC`, keyArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if m.ByKey, err = scanRows(rows, func(r *sql.Rows) (MetricsByKey, error) {
+		var bk MetricsByKey
+		return bk, r.Scan(&bk.KeyID, &bk.KeyName, &bk.Count, &bk.PromptTokens, &bk.OutputTokens, &bk.AvgLatencyMs, &bk.AvgTokPerSec)
+	}); err != nil {
+		return nil, err
+	}
+
+	rows, err = s.db.Query(`SELECT day,
+		SUM(requests), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(tokens_saved), 0)
+		FROM daily`+whereClause(win)+` GROUP BY day ORDER BY day`, winArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if m.ByDay, err = scanRows(rows, func(r *sql.Rows) (MetricsByDay, error) {
+		var bd MetricsByDay
+		return bd, r.Scan(&bd.Bucket, &bd.Count, &bd.PromptTokens, &bd.OutputTokens, &bd.TokensSaved)
+	}); err != nil {
+		return nil, err
+	}
+
+	if err := s.db.QueryRow(`SELECT
+		COALESCE(SUM(compressed_requests), 0),
+		COALESCE(SUM(tokens_saved), 0),
+		COALESCE(SUM(compressed_prompt_tokens), 0),
+		COALESCE(SUM(pre_bytes), 0),
+		COALESCE(SUM(post_bytes), 0)
+		FROM daily`+whereClause(win), winArgs...).Scan(
+		&m.Compression.CompressedRequests, &m.Compression.TokensSaved,
+		&m.Compression.PromptTokens,
+		&m.Compression.PreBytes, &m.Compression.PostBytes,
+	); err != nil {
+		return nil, err
+	}
+
+	return m, nil
+}
+
+// MonthTokens returns month-scoped (day, model) token sums from the `daily`
+// rollup — which is itself the durable request record distilled from events
+// (ts/model/tokens per request, streaming backfill included). Local month
 // window, same as the activity grid; rows ordered by day then model.
+//
+// The model filter keeps the mirror-endpoint labels out: daily.model is the
+// category label, so 'web search'/'web fetch' rows would otherwise show up as
+// models on the cost card. The token filter drops them for free, and the row
+// with no model and no labels stays excluded exactly as before.
 func (s *Store) MonthTokens(year, month int) ([]TokenRow, error) {
 	first := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.Local)
 	rows, err := s.db.Query(`SELECT
-		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
+		day,
 		model,
 		COALESCE(SUM(prompt_tokens), 0),
-		COALESCE(SUM(prompt_cached_tokens), 0),
+		COALESCE(SUM(cached_tokens), 0),
 		COALESCE(SUM(output_tokens), 0)
-		FROM events
-		WHERE ts >= ? AND ts < ? AND model != ''
+		FROM daily
+		WHERE day >= ? AND day < ? AND model != ''
 		  AND (prompt_tokens > 0 OR output_tokens > 0)
-		GROUP BY 1, 2 ORDER BY 1`, first.UnixMilli(), first.AddDate(0, 1, 0).UnixMilli())
+		GROUP BY day, model ORDER BY day`,
+		localDay(first), localDay(first.AddDate(0, 1, 0)))
 	if err != nil {
 		return nil, err
 	}
@@ -896,7 +1182,6 @@ type ActivityMonth struct {
 // DailyActivity returns per-day usage for the activity grid. days limits
 // the window (default 365). Days without events are simply absent — the
 // UI fills empty cells from the date range, not from rows.
-// ponytail: 32k rows GROUP BY day is instant in SQLite; no counter table.
 func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
 	if days <= 0 {
 		days = 365
@@ -910,16 +1195,25 @@ func (s *Store) DailyActivity(days int) ([]ActivityDay, error) {
 }
 
 // ActivityBetween returns per-day usage for [from, to) in server-local
-// time. Rows are ordered oldest first; days without events are absent.
+// time, read from the `daily` rollup. Rows are ordered oldest first; days
+// without events are absent.
 func (s *Store) ActivityBetween(from, to time.Time) ([]ActivityDay, error) {
+	fromDay := localDay(from)
+	endDay := localDay(to)
+	// [from, to) in local-day terms: when `to` sits on local midnight that day
+	// itself is outside the window, otherwise the current day is included
+	// (DailyActivity passes now, mid-day, as `to`).
+	if mid := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.Local); to.Equal(mid) {
+		endDay = localDay(to.AddDate(0, 0, -1))
+	}
 	rows, err := s.db.Query(`SELECT
-		strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime'),
-		COUNT(*),
+		day,
+		COALESCE(SUM(requests), 0),
 		COALESCE(SUM(prompt_tokens), 0),
 		COALESCE(SUM(output_tokens), 0),
-		COALESCE(GROUP_CONCAT(DISTINCT NULLIF(` + categoryExpr + `, '')), '')
-		FROM events WHERE ts >= ? AND ts < ?
-		GROUP BY 1 ORDER BY 1`, from.UnixMilli(), to.UnixMilli())
+		COALESCE(GROUP_CONCAT(DISTINCT NULLIF(model, '')), '')
+		FROM daily WHERE day >= ? AND day <= ?
+		GROUP BY day ORDER BY day`, fromDay, endDay)
 	if err != nil {
 		return nil, err
 	}

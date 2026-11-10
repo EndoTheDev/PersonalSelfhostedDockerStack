@@ -240,6 +240,7 @@ func TestStoreMonthTokens(t *testing.T) {
 	insert(nov3, "other", 7, 3, 200)
 	insert(nov3, "", 55, 55, 200)                 // model-less row excluded
 	insert(1793318400000, "glm-5.3", 99, 99, 200) // 2026-10-30 — outside the window (even in +07)
+	mustRollup(t, store)
 
 	rows, err := store.MonthTokens(2026, 11)
 	if err != nil {
@@ -294,7 +295,9 @@ func TestRoundTripPricedStream(t *testing.T) {
 	resp.Body.Close()
 
 	// "glm" is unmapped in the seed map — the row must still render, cost 0.
-	// Snapshot() serves the cache now - simulate one paygLoop tick.
+	// Snapshot() serves the cache now - simulate one paygLoop tick (the rollup
+	// writer first, then the aggregate that reads `daily`).
+	srv.rollupRecent()
 	srv.payg.set(srv.paygCompute())
 
 	waitFor(t, func() bool {
@@ -352,6 +355,7 @@ func TestStoreMonthTokensCached(t *testing.T) {
 		Model: "glm-5.3", PromptTokens: 1000, CachedTokens: 960, OutputTokens: 20}); err != nil {
 		t.Fatal(err)
 	}
+	mustRollup(t, store)
 	rows, err := store.MonthTokens(2026, 11)
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +375,7 @@ func TestUpdateEventMetricsCached(t *testing.T) {
 	if err := store.UpdateEventMetrics(id, "glm-5.3", 1000, 960, 20, 0, 0, 0, 0, 1500); err != nil {
 		t.Fatal(err)
 	}
+	mustRollup(t, store)
 	rows, err := store.MonthTokens(time.Now().Year(), int(time.Now().Month()))
 	if err != nil {
 		t.Fatal(err)
