@@ -711,22 +711,95 @@ func (s *Store) RebuildDay(day string) error {
 }
 
 // DaysWithEvents lists every local day the event log covers, oldest first.
+//
+// It walks the calendar between the newest and oldest event and asks the ts
+// index whether each day holds any row: one index seek per day instead of one
+// strftime() per event. That matters because the backfill runs this before it
+// builds anything — on a five-year log it is ~1.8k seeks (~0.4s) against 9.3M
+// row-wise date conversions (~10x the cost of a whole day's rebuild), and it is
+// what makes rollup_days_total appear seconds after boot instead of minutes.
 func (s *Store) DaysWithEvents() ([]string, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT strftime('%Y-%m-%d', ts/1000, 'unixepoch', 'localtime') AS day
-		FROM events ORDER BY day`)
-	if err != nil {
+	var minTS, maxTS sql.NullInt64
+	if err := s.db.QueryRow(`SELECT min(ts), max(ts) FROM events`).Scan(&minTS, &maxTS); err != nil {
 		return nil, err
 	}
-	return scanRows(rows, func(r *sql.Rows) (string, error) {
-		var d string
-		return d, r.Scan(&d)
-	})
+	if !minTS.Valid || !maxTS.Valid {
+		return nil, nil
+	}
+	var days []string
+	last := time.UnixMilli(maxTS.Int64)
+	for d := startOfLocalDay(minTS.Int64); !d.After(last); d = d.AddDate(0, 0, 1) {
+		ok, err := s.dayHasEvents(d)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			days = append(days, localDay(d))
+		}
+	}
+	return days, nil
+}
+
+// startOfLocalDay is midnight local for the day ts falls in.
+func startOfLocalDay(ts int64) time.Time {
+	t := time.UnixMilli(ts)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local)
+}
+
+// dayHasEvents asks the ts index whether a local day has any events.
+func (s *Store) dayHasEvents(day time.Time) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM events WHERE ts >= ? AND ts < ?)`,
+		day.UnixMilli(), day.AddDate(0, 0, 1).UnixMilli()).Scan(&ok)
+	return ok, err
+}
+
+// DayBuilt reports whether `daily` already holds rows for a local day. The
+// background backfill uses it as its resume cursor: the database, not a
+// process variable, says which days are done, so a kill at any point leaves a
+// restart with nothing to remember.
+func (s *Store) DayBuilt(day string) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM daily WHERE day = ?)`, day).Scan(&ok)
+	return ok, err
+}
+
+// RollupCounts reports how many days of history the event log covers (total)
+// and how many have rows in `daily` (done). The backfill calls this once when
+// it starts and once when it ends — the live counter in between is its own.
+//
+// History ends today. Rows stamped after local midnight (a skewed clock, a
+// client-stamped ts) are not history and no writer owns them, so counting such
+// a day in total would peg done below total forever — the dashboard's
+// "building history" indicator would never hide.
+func (s *Store) RollupCounts() (total, done int, err error) {
+	days, err := s.DaysWithEvents()
+	if err != nil {
+		return 0, 0, err
+	}
+	today := localDay(time.Now())
+	for _, d := range days {
+		if d <= today {
+			total++
+		}
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(DISTINCT day) FROM daily`).Scan(&done); err != nil {
+		return total, 0, err
+	}
+	// A day with events always produces at least one rollup row, so done
+	// cannot legitimately exceed total. Clamp: a row left behind by another
+	// store copy must not make /stats report a negative "remaining".
+	if done > total {
+		done = total
+	}
+	return total, done, nil
 }
 
 // BackfillRollup rebuilds every day that has events, oldest first, and
-// returns how many days it built. Called once at boot: daily is derived, so a
-// fresh deploy (or a new column) needs one pass over the history it covers.
-// Idempotent — a restart just rebuilds the same days.
+// returns how many days it built. Synchronous and complete — the daemon does
+// NOT call this at boot (it would block start on a multi-year store); the
+// server runs Store days one at a time in the background instead, see
+// Server.backfillRollup. Kept for a full rebuild on demand and for tests.
 func (s *Store) BackfillRollup() (int, error) {
 	days, err := s.DaysWithEvents()
 	if err != nil {
