@@ -193,6 +193,7 @@ func TestMetricsAggregateTPS(t *testing.T) {
 		Status: 200, Model: "glm", OutputTokens: 30}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	mustRollup(t, s)
 
 	m, err := s.Metrics(0)
 	if err != nil {
@@ -227,6 +228,7 @@ func TestMetricsAggregateTPS(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE events SET key_id = ? WHERE id = ?`, keyID, 4); err != nil {
 		t.Fatalf("attach key: %v", err)
 	}
+	mustRollup(t, s)
 	m, err = s.Metrics(0)
 	if err != nil {
 		t.Fatalf("metrics: %v", err)

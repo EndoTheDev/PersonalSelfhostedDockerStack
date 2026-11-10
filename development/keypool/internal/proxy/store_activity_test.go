@@ -23,6 +23,15 @@ func seedEvent(t *testing.T, s *Store, ts int64, path, model string, prompt, out
 	}
 }
 
+// mustRollup builds every day the event log covers — exactly what the boot
+// backfill does — so the daily-backed readers have rows to answer from.
+func mustRollup(t *testing.T, s *Store) {
+	t.Helper()
+	if _, err := s.BackfillRollup(); err != nil {
+		t.Fatalf("rollup: %v", err)
+	}
+}
+
 func TestDailyActivity_BucketsAndModels(t *testing.T) {
 	s := mustStore(t)
 	now := time.Now()
@@ -36,6 +45,7 @@ func TestDailyActivity_BucketsAndModels(t *testing.T) {
 	seedActivity(t, s, midnight.Add(2*time.Minute).UnixMilli(), "glm-5.3-flash", 50, 10)
 	seedActivity(t, s, yesterday.UnixMilli(), "glm-5.3", 10, 1)
 	seedActivity(t, s, threeDaysAgo.UnixMilli(), "", 5, 0) // model-less row
+	mustRollup(t, s)
 
 	rows, err := s.DailyActivity(7)
 	if err != nil {
@@ -81,6 +91,7 @@ func TestDailyActivity_WebCategories(t *testing.T) {
 	seedEvent(t, s, ts, "/api/web_fetch", "", 0, 0)
 	seedEvent(t, s, ts, "/api/chat", "glm-5.3", 100, 20)
 	seedEvent(t, s, ts, "/api/tags", "", 0, 0) // unlabeled passthrough
+	mustRollup(t, s)
 
 	rows, err := s.DailyActivity(7)
 	if err != nil {
@@ -110,6 +121,7 @@ func TestMetrics_WebCategories(t *testing.T) {
 	seedEvent(t, s, ts, "/api/web_search", "", 0, 0)
 	seedEvent(t, s, ts, "/api/web_fetch", "", 0, 0)
 	seedEvent(t, s, ts, "/api/tags", "", 0, 0)
+	mustRollup(t, s)
 
 	m, err := s.Metrics(0)
 	if err != nil {
@@ -153,6 +165,7 @@ func TestDailyActivity_LocalMidnightBoundary(t *testing.T) {
 	seedActivity(t, s, todayStart.Add(time.Second).UnixMilli(), "glm-5.3", 1, 1)     // first second of today
 	seedActivity(t, s, todayStart.Add(-time.Minute).UnixMilli(), "glm-5.3", 1, 1)    // yesterday 23:59
 	seedActivity(t, s, todayStart.Add(-24*time.Hour).UnixMilli(), "glm-5.3", 1, 1)   // yesterday 00:00 exactly
+	mustRollup(t, s)
 
 	rows, err := s.DailyActivity(1)
 	if err != nil {
@@ -187,6 +200,7 @@ func TestMonthlyActivity(t *testing.T) {
 	seedActivity(t, s, first.Add(-time.Millisecond).UnixMilli(), "glm-5.3", 1, 1)
 	// First second after the month ends: must NOT land either.
 	seedActivity(t, s, first.AddDate(0, 1, 0).UnixMilli(), "glm-5.3", 1, 1)
+	mustRollup(t, s)
 
 	m, err := s.MonthlyActivity(now.Year(), int(now.Month()))
 	if err != nil {

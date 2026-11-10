@@ -388,16 +388,36 @@ func (s *Server) paygCompute() PAYGBreakdown {
 	return computePAYG(now, rows, resolvePrices(explicit, modelMap, prices))
 }
 
-// paygLoop computes once at startup, then every paygRefreshEvery.
+// paygLoop computes once at startup, then every paygRefreshEvery. It is also
+// the rollup writer: each tick rebuilds the two days live traffic can touch
+// (today and yesterday — a request that crosses local midnight lands on one of
+// them), then recomputes the month cost from the freshly built rows.
 // ponytail: ceiling - the cost line lags real traffic by up to one tick;
 // monthly spend does not need live precision. Upgrade path: invalidate from
 // the event-insert path if a live counter is ever wanted.
 func (s *Server) paygLoop() {
+	s.rollupRecent()
 	s.payg.set(s.paygCompute())
 	ticker := time.NewTicker(paygRefreshEvery)
 	defer ticker.Stop()
 	for range ticker.C {
+		s.rollupRecent()
 		s.payg.set(s.paygCompute())
+	}
+}
+
+// rollupRecent rebuilds today's and yesterday's `daily` rows from the event
+// log. Two days only: older days cannot receive new events, so they are built
+// once by the boot backfill and left alone.
+func (s *Server) rollupRecent() {
+	if s.store == nil {
+		return
+	}
+	now := time.Now()
+	for _, day := range []string{localDay(now), localDay(now.AddDate(0, 0, -1))} {
+		if err := s.store.RebuildDay(day); err != nil {
+			log.Printf("warning: rollup %s: %v", day, err)
+		}
 	}
 }
 
