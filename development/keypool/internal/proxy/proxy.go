@@ -2361,12 +2361,25 @@ func envDurOr(key string, def time.Duration) time.Duration {
 // /admin/compression PUT   — update compression config
 // /admin/metrics    GET    — aggregated metrics ?hours= (default = 7 days;
 //                          absent and 0 both map to the default)
-// /admin/activity   GET    — per-day activity grid data: ?days= (default 365)
-//                           or ?month=YYYY-MM (month grid + month total)
+// /admin/activity   GET    — per-day activity grid data: ?days= (default 365),
+//                           ?month=YYYY-MM (month grid + month total), or
+//                           ?from=YYYY-MM-DD&to=YYYY-MM-DD (inclusive range,
+//                           plus the first day the log covers)
 //
 // No auth — single-user localhost assumption (same as the proxy itself).
 // After any mutation, the server reloads the key pool so the proxy picks
 // up changes without a restart.
+
+// ActivityRange is the ?from=&to= response: the days that have usage inside
+// the window, plus First — the oldest day the event log covers ("" on an empty
+// log). The client bounds its year navigation with First so it can never walk
+// back past the start of history.
+type ActivityRange struct {
+	From  string        `json:"from"`
+	To    string        `json:"to"`
+	First string        `json:"first"`
+	Days  []ActivityDay `json:"days"`
+}
 
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -2606,6 +2619,50 @@ func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			json.NewEncoder(w).Encode(m)
+			return
+		}
+		// ?from=YYYY-MM-DD&to=YYYY-MM-DD — explicit calendar window, both
+		// ends inclusive. Same rows as ?days=, but anchored so the year view
+		// can ask for any year instead of only a window ending today.
+		// The response is an object rather than the bare array ?days= returns:
+		// it also carries the oldest day the log covers, which is what bounds
+		// year navigation on the client.
+		if r.URL.Query().Get("from") != "" || r.URL.Query().Get("to") != "" {
+			from, err := time.ParseInLocation("2006-01-02", r.URL.Query().Get("from"), time.Local)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("from must be YYYY-MM-DD"))
+				return
+			}
+			to, err := time.ParseInLocation("2006-01-02", r.URL.Query().Get("to"), time.Local)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("to must be YYYY-MM-DD"))
+				return
+			}
+			if to.Before(from) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("to must not be before from"))
+				return
+			}
+			// ActivityBetween is [from, to): hand it the midnight after `to`
+			// so both named days are included.
+			rows, err := s.store.ActivityBetween(from, to.AddDate(0, 0, 1))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			if rows == nil {
+				rows = []ActivityDay{}
+			}
+			first, err := s.store.FirstEventDay()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			json.NewEncoder(w).Encode(ActivityRange{
+				From:  from.Format("2006-01-02"),
+				To:    to.Format("2006-01-02"),
+				First: first,
+				Days:  rows,
+			})
 			return
 		}
 		days := 0

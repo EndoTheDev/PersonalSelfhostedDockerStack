@@ -47,6 +47,13 @@
   .atitle{font-weight:700;min-width:130px;text-align:center}
   #activity-tot{margin-left:auto;font-size:12px}
   .arow{display:flex;gap:5px;align-items:flex-start}
+  /* year view: 12 month columns in the GitHub calendar layout; x-scroll only a fallback */
+  .yrow{display:flex;gap:8px;flex:1;overflow-x:auto}
+  .amonth{flex:0 0 auto;cursor:pointer}
+  .amonth:hover .amlbl{text-decoration:underline}
+  .amlbl{font-size:9px;color:var(--dim);height:13px;line-height:13px;text-align:center}
+  .yawd{padding-top:16px}
+  #rollup-note{margin-bottom:8px;font-size:12px}
   .awd{display:grid;grid-template-rows:repeat(7,11px);gap:3px;font-size:9px;color:var(--dim);text-align:right}
   .awd i{font-style:normal;line-height:11px;height:11px}
   .acells{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
@@ -79,14 +86,20 @@
 <section><h2>Activity</h2>
 <div class="apanel" id="a-panel">
   <div class="aphead">
-    <button class="anav" id="a-prev" onclick="shiftMonth(-1)" title="previous month">&lsaquo;</button>
+    <button class="anav" id="a-prev" onclick="navStep(-1)" title="previous month">&lsaquo;</button>
     <span class="atitle" id="a-title"></span>
-    <button class="anav" id="a-next" onclick="shiftMonth(1)" title="next month">&rsaquo;</button>
+    <button class="anav" id="a-next" onclick="navStep(1)" title="next month">&rsaquo;</button>
+    <button class="anav" id="a-view" onclick="toggleView()" title="open the year calendar">Year</button>
     <span class="dim" id="activity-tot"></span>
   </div>
+  <div class="dim" id="rollup-note" style="display:none"></div>
   <div class="arow" id="a-month-wrap">
     <div class="awd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
     <div class="acells" id="activity-grid"></div>
+  </div>
+  <div class="arow" id="a-year-wrap" style="display:none">
+    <div class="awd yawd"><i></i><i>Mon</i><i></i><i>Wed</i><i></i><i>Fri</i><i></i></div>
+    <div class="yrow" id="activity-year"></div>
   </div>
   <div class="alegend">Less <i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> More</div>
 </div>
@@ -192,12 +205,20 @@ function barColor(pct){
   return '#3fb950';
 }
 
-// GitHub-style activity grid: one calendar month, 7 day-rows (Sun=0…Sat=6),
-// GitHub's 5-step ramp, no frameworks. The < > arrows walk months over
-// /admin/activity?month=. The year view that used to live here is gone:
-// events retention is 32d, so 11 of its 12 columns could only ever be empty,
-// and its query scanned the whole table to render them.
-let aMonth=''; // displayed month, 'YYYY-MM'; '' = start at the current month
+// GitHub-style activity grid, two views over one visual language (7 day-rows,
+// Sun=0…Sat=6, GitHub's 5-step ramp, no frameworks):
+//   month (default) — one calendar month, /admin/activity?month=YYYY-MM
+//   year            — 12 month columns for one calendar year, 365/366 day
+//                     cells, /admin/activity?from=&to= (one request; the
+//                     rollup makes it a 2 ms query at ten years of data)
+// The < > arrows walk whichever view is up and the Year/Month button switches,
+// so the month view is one click away from the year and back. Only one view's
+// cells are ever in the DOM: switching clears the other grid, which keeps the
+// page at ≤366 day cells.
+let aMonth='';       // displayed month, 'YYYY-MM'; '' = start at the current month
+let aYearView=false; // year calendar up?
+let aYear=null;      // displayed year, null until the first year render
+let firstYear=null;  // earliest year with events, as reported by the server
 
 // shared day-ramp helpers
 const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -216,8 +237,35 @@ function monthShift(iso,d){
   m+=d;
   return `${y+Math.floor((m-1)/12)}-${String(((m-1+12)%12)+1).padStart(2,'0')}`;
 }
+function curYear(){ return new Date().getFullYear(); }
 function shiftMonth(d){
   aMonth=monthShift(aMonth||curMonthIso(),d); // '' if first fetch not back yet
+  loadActivity();
+}
+// Year bounds: never past the current year, never before the first year the
+// event log covers. Before the server has said (firstYear null), the lower
+// bound is the current year, so < stays disabled rather than walking into
+// nothing.
+function yearLo(){ return firstYear==null?curYear():firstYear; }
+function shiftYear(d){
+  if(aYear==null) return;
+  const y=aYear+d;
+  if(y>curYear()||y<yearLo()) return;
+  aYear=y;
+  loadActivity();
+}
+function navStep(d){ aYearView?shiftYear(d):shiftMonth(d); }
+function toggleView(){
+  aYearView=!aYearView;
+  if(aYearView){
+    const y=aMonth?Number(aMonth.slice(0,4)):curYear();
+    aYear=Math.min(curYear(),Math.max(yearLo(),y));
+  } else if(aYear!=null){
+    // leaving the year view: stay in the year that was on screen instead of
+    // jumping back to whichever month the month view last showed
+    const mo=aMonth?aMonth.slice(5):String(new Date().getMonth()+1).padStart(2,'0');
+    aMonth=`${aYear}-${mo}`;
+  }
   loadActivity();
 }
 
@@ -229,7 +277,14 @@ function renderActivity(m){
   const monthLabel=first.toLocaleString('en',{month:'long',year:'numeric'});
   $('#a-title').textContent=monthLabel;
   $('#a-prev').disabled=false;
+  $('#a-prev').title='previous month';
   $('#a-next').disabled=m.month>=curMonthIso();
+  $('#a-next').title='next month';
+  $('#a-view').textContent='Year';
+  $('#a-view').title='open the year calendar';
+  $('#a-month-wrap').style.display='';
+  $('#a-year-wrap').style.display='none';
+  $('#activity-year').innerHTML=''; // one view's cells at a time
   $('#activity-tot').textContent=`${m.total.toLocaleString()} requests in ${monthLabel}`;
 
   const byDate={};let max=0;
@@ -244,6 +299,45 @@ function renderActivity(m){
     cells.push(cell(day,byDate[iso(day)]||null,max));
   }
   $('#activity-grid').innerHTML=cells.join('');
+}
+
+// Year view: 12 month columns for one calendar year, oldest month leftmost,
+// built from the rollup rows /admin/activity?from=&to= returns. Days inside the
+// window that have no rows stay empty cells — an entirely empty year renders
+// 365 (or 366) empty cells and reports 0 requests, no special case.
+function renderYear(d){
+  const rows=(d&&d.days)||[];
+  firstYear=d&&d.first?Number(String(d.first).slice(0,4)):null;
+  const y=aYear==null?curYear():aYear;
+  const byDate={};let max=0,total=0;
+  for(const r of rows){byDate[r.date]=r;if(r.count>max)max=r.count;total+=r.count;}
+  max=Math.max(max,1); // an empty year still stays off the ramp
+  $('#a-title').textContent=String(y);
+  $('#a-prev').disabled=y<=yearLo();
+  $('#a-prev').title='previous year';
+  $('#a-next').disabled=y>=curYear();
+  $('#a-next').title='next year';
+  $('#a-view').textContent='Month';
+  $('#a-view').title='back to one month';
+  $('#a-month-wrap').style.display='none';
+  $('#activity-grid').innerHTML=''; // ≤366 day cells in the DOM at a time
+  $('#a-year-wrap').style.display='';
+  $('#activity-tot').textContent=`${total.toLocaleString()} requests in ${y}`;
+
+  const cols=[];
+  for(let mo=0;mo<12;mo++){
+    const firstOfMonth=new Date(y,mo,1); firstOfMonth.setHours(12,0,0,0);
+    const nDays=new Date(y,mo+1,0).getDate();
+    const cells=[];
+    for(let i=0;i<firstOfMonth.getDay();i++)cells.push('<span class="ghost"></span>');
+    for(let k=1;k<=nDays;k++){
+      const day=new Date(y,mo,k); day.setHours(12,0,0,0);
+      cells.push(cell(day,byDate[iso(day)]||null,max));
+    }
+    const mm=String(mo+1).padStart(2,'0');
+    cols.push(`<div class="amonth" data-month="${y}-${mm}" title="open ${firstOfMonth.toLocaleString('en',{month:'long'})} ${y}"><div class="amlbl">${firstOfMonth.toLocaleString('en',{month:'short'})}</div><div class="acells">${cells.join('')}</div></div>`);
+  }
+  $('#activity-year').innerHTML=cols.join('');
 }
 
 // tooltip: black rounded box following the pointer, delegated on the panel
@@ -261,11 +355,27 @@ panel.addEventListener('mousemove',e=>{
   placeTip(e);
 });
 panel.addEventListener('mouseleave',()=>atip.style.display='none');
+// click a month column in the year view to zoom into that month
+panel.addEventListener('click',e=>{
+  const m=e.target&&e.target.closest?e.target.closest('.amonth'):null;
+  if(!m||!aYearView)return;
+  aYearView=false;
+  aMonth=m.dataset.month;
+  loadActivity();
+});
 
 function loadActivity(){
+  if(aYearView){
+    const y=aYear==null?curYear():aYear;
+    fetch(`/admin/activity?from=${y}-01-01&to=${y}-12-31`)
+      .then(r=>r.json())
+      .then(d=>{ if(aYearView) renderYear(d); }) // drop a reply the view no longer wants
+      .catch(()=>{});
+    return;
+  }
   fetch('/admin/activity?month='+(aMonth||curMonthIso()))
     .then(r=>r.json())
-    .then(d=>renderActivity(d))
+    .then(d=>{ if(!aYearView) renderActivity(d); })
     .catch(()=>{});
 }
 
@@ -305,6 +415,19 @@ function renderStats(s){
   const cards=[['Requests',s.total],['OK',s.ok],['429',s.rate_429],['5xx',s.server_5xx],['Retries',s.retries],['Upstream Err',s.upstream_errors]];
   $('#stats-cards').innerHTML=cards.map(([l,n])=>`<div class="card"><div class="num">${n}</div><div class="lbl">${l}</div></div>`).join('');
   renderPayg(s.payg);
+  // Rollup backfill progress: while the log is still being rolled up, say so
+  // next to the history it is building. Equal counts (or an empty store) mean
+  // there is nothing left to build, so the line goes away. Fed by the /stats
+  // snapshot this renderer is already called with — no extra polling.
+  const done=s.rollup_days_done||0, tot=s.rollup_days_total||0;
+  const note=$('#rollup-note');
+  if(tot && done<tot){
+    note.innerHTML=`building history: ${esc(s.rollup_current||'…')} <span class="dim">(${done}/${tot} days)</span>`;
+    note.title=`${done} of ${tot} days rolled up`;
+    note.style.display='';
+  } else {
+    note.style.display='none';
+  }
   if(s.last_upstream_error){
     const t=s.last_upstream_error_at?new Date(s.last_upstream_error_at*1000).toLocaleTimeString():'';
     $('#last-upstream-err').innerHTML=`<span class="dim">${t}</span> <span class="err">${esc(s.last_upstream_error)}</span>${s.client_cancels?` <span class="dim">(client cancels: ${s.client_cancels} — not upstream)</span>`:''}`;
