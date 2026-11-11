@@ -397,24 +397,46 @@ func (s *Server) paygCompute() PAYGBreakdown {
 // the event-insert path if a live counter is ever wanted.
 func (s *Server) paygLoop() {
 	s.rollupRecent()
+	s.refreshStats()
 	s.payg.set(s.paygCompute())
 	ticker := time.NewTicker(paygRefreshEvery)
 	defer ticker.Stop()
 	for range ticker.C {
 		s.rollupRecent()
+		s.refreshStats()
 		s.payg.set(s.paygCompute())
 	}
 }
 
-// rollupRecent rebuilds today's and yesterday's `daily` rows from the event
-// log. Two days only: older days cannot receive new events, so they are built
-// once by the boot backfill and left alone.
+// refreshStats republishes the dashboard counters after the ticker's rollup
+// write. It runs here, next to rollupRecent and off the request path: the sum
+// is over rollup rows, and Snapshot() - called twice per proxied request -
+// only reads atomics.
+func (s *Server) refreshStats() {
+	if err := s.statsFromDaily(); err != nil {
+		log.Printf("warning: stats from daily: %v", err)
+	}
+}
+
+// rollupRecent rebuilds the `daily` rows that can still change from the event
+// log: today and yesterday, plus tomorrow.
+//
+// Tomorrow is here for the dashboard counters, not for traffic. They are summed
+// from `daily` (Store.StatsTotals), so a request stamped after local midnight -
+// a clock that jumped, a row carried in from another copy - has to land in a
+// rollup that someone owns, or /stats quietly under-reports it forever. An empty
+// tomorrow costs one indexed range scan per tick. Older days cannot receive new
+// events, so they are built once by the boot backfill and left alone.
 func (s *Server) rollupRecent() {
 	if s.store == nil {
 		return
 	}
 	now := time.Now()
-	for _, day := range []string{localDay(now), localDay(now.AddDate(0, 0, -1))} {
+	for _, day := range []string{
+		localDay(now.AddDate(0, 0, 1)),
+		localDay(now),
+		localDay(now.AddDate(0, 0, -1)),
+	} {
 		if err := s.store.RebuildDay(day); err != nil {
 			log.Printf("warning: rollup %s: %v", day, err)
 		}

@@ -157,10 +157,21 @@ CREATE TABLE IF NOT EXISTS daily (
   compressed_prompt_tokens INTEGER NOT NULL DEFAULT 0,
   pre_bytes                INTEGER NOT NULL DEFAULT 0,
   post_bytes               INTEGER NOT NULL DEFAULT 0,
+  -- retries: retried requests in the bucket. NULL means the row was built by a
+  -- version that did not record them - a stale day the background walk has to
+  -- rebuild before the dashboard counters can trust it (see DayStale).
+  retries                  INTEGER,
   PRIMARY KEY (day, model, key_id, status_class));
 CREATE INDEX IF NOT EXISTS idx_daily_day ON daily(day);
 `); err != nil {
 		return err
+	}
+	// retries landed after `daily` shipped: rows built by the older rollup keep
+	// NULL, which is how DayStale spots a day the counters cannot trust yet.
+	if _, err := s.db.Exec(`ALTER TABLE daily ADD COLUMN retries INTEGER`); err != nil {
+		if !isDupColErr(err) {
+			return err
+		}
 	}
 	// ponytail: ceiling — try/ignore works because we add columns once and
 	// never rename/drop. If migrations get complex, add a schema_version table.
@@ -577,27 +588,55 @@ func (s *Store) RecentEvents(limit int) ([]Event, error) {
 	})
 }
 
-// EventCounts returns aggregate request counts from the events table for
-// dashboard hydration on daemon startup. Single query, single round-trip.
-func (s *Store) EventCounts() (total, ok, rate429, server5xx, retries int64, err error) {
-	err = s.db.QueryRow(`SELECT
-		COUNT(*),
-		COALESCE(SUM(CASE WHEN status >= 200 AND status < 300 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN retry = 1 THEN 1 ELSE 0 END), 0)
-		FROM events`).Scan(&total, &ok, &rate429, &server5xx, &retries)
-	return
+// Totals is the dashboard's aggregate counter block, as persisted in `daily`.
+type Totals struct {
+	Total          int64
+	OK             int64
+	Rate429        int64
+	Server5xx      int64
+	Retries        int64
+	CompressedReqs int64
+	TokensSaved    int64
 }
 
-// CompressionCounts returns aggregate compression stats for dashboard
-// hydration on daemon startup.
-func (s *Store) CompressionCounts() (compressedReq, tokensSaved int64, err error) {
-	err = s.db.QueryRow(`SELECT
-		COALESCE(SUM(CASE WHEN compressed = 1 THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(tokens_saved), 0)
-		FROM events`).Scan(&compressedReq, &tokensSaved)
-	return
+// statsTotalsSQL sums the dashboard counters out of the `daily` rollup - the
+// boot source for them. It reads one row per (day, model, key, status class),
+// i.e. thousands of rows for years of history, in place of one row per request
+// (9.3M for five years). Every counter maps exactly onto the per-event SQL it
+// replaced:
+//
+//	total        COUNT(*)                 -> SUM(requests)
+//	ok           200 <= status < 300      -> status_class '2xx'
+//	rate429      status = 429             -> status_class '429'
+//	server5xx    status >= 500            -> status_class '5xx'
+//	                                         (statusClassExpr has no upper
+//	                                         bound either)
+//	retries      retry = 1                -> retries
+//	compressed   compressed = 1           -> compressed_requests
+//	tokens_saved SUM(tokens_saved)        -> tokens_saved
+//
+// `retries > 0` keeps a stale NULL day (DayStale) out of the sum instead of
+// NULLing the column outright - it under-reports until the walk rebuilds it.
+const statsTotalsSQL = `SELECT
+	COALESCE(SUM(requests), 0),
+	COALESCE(SUM(CASE WHEN status_class = '2xx' THEN requests ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status_class = '429' THEN requests ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status_class = '5xx' THEN requests ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN retries > 0 THEN retries ELSE 0 END), 0),
+	COALESCE(SUM(compressed_requests), 0),
+	COALESCE(SUM(tokens_saved), 0)
+	FROM daily`
+
+// StatsTotals returns the dashboard counters from `daily`. O(rollup rows), not
+// O(events): this is what keeps boot-to-first-response independent of how much
+// history the log holds. The rollup is itself rebuilt from events (RebuildDay),
+// so these are the numbers the old per-event aggregate produced - pinned by
+// TestStatsTotalsMatchesEventScan.
+func (s *Store) StatsTotals() (Totals, error) {
+	var t Totals
+	err := s.db.QueryRow(statsTotalsSQL).Scan(&t.Total, &t.OK, &t.Rate429,
+		&t.Server5xx, &t.Retries, &t.CompressedReqs, &t.TokensSaved)
+	return t, err
 }
 
 // SeedIfEmpty is the one-shot migration path: if no providers exist and
@@ -665,7 +704,8 @@ END`
 const rollupDaySQL = `INSERT INTO daily (
 	day, model, key_id, status_class, requests, prompt_tokens, cached_tokens,
 	output_tokens, latency_sum, latency_n, tps_sum, tps_n,
-	tokens_saved, compressed_requests, compressed_prompt_tokens, pre_bytes, post_bytes)
+	tokens_saved, compressed_requests, compressed_prompt_tokens, pre_bytes, post_bytes,
+	retries)
 SELECT
 	?, ` + categoryExpr + `, COALESCE(key_id, 0), ` + statusClassExpr + `,
 	COUNT(*),
@@ -680,7 +720,8 @@ SELECT
 	COALESCE(SUM(CASE WHEN compressed = 1 THEN 1 ELSE 0 END), 0),
 	COALESCE(SUM(CASE WHEN compressed = 1 THEN prompt_tokens ELSE 0 END), 0),
 	COALESCE(SUM(pre_bytes), 0),
-	COALESCE(SUM(post_bytes), 0)
+	COALESCE(SUM(post_bytes), 0),
+	COALESCE(SUM(CASE WHEN retry = 1 THEN 1 ELSE 0 END), 0)
 FROM events
 WHERE ts >= ? AND ts < ?
 GROUP BY 2, 3, 4`
@@ -761,6 +802,16 @@ func (s *Store) dayHasEvents(day time.Time) (bool, error) {
 func (s *Store) DayBuilt(day string) (bool, error) {
 	var ok bool
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM daily WHERE day = ?)`, day).Scan(&ok)
+	return ok, err
+}
+
+// DayStale reports whether a built day predates the retries column: its rows
+// are there, but a counter the dashboard needs was never recorded in them. The
+// background walk rebuilds such a day once - RebuildDay recomputes every
+// column from the event log - after which it is fresh forever.
+func (s *Store) DayStale(day string) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM daily WHERE day = ? AND retries IS NULL)`, day).Scan(&ok)
 	return ok, err
 }
 

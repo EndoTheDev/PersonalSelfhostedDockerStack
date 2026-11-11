@@ -1835,7 +1835,16 @@ func (s *Server) backfillRollup() {
 			continue
 		}
 		if ok {
-			continue
+			// Built, but by a version that did not record the retry count:
+			// the dashboard counters cannot be answered from it. Rebuild once.
+			stale, err := s.store.DayStale(day)
+			if err != nil {
+				log.Printf("warning: rollup %s: %v", day, err)
+				continue
+			}
+			if !stale {
+				continue
+			}
 		}
 		s.rollup.setCurrent(day)
 		if rollupDayHook != nil {
@@ -1848,8 +1857,20 @@ func (s *Server) backfillRollup() {
 		}
 		s.rollup.builtOne()
 		built++
+		// Publish the day as it lands: /stats total climbs with the build
+		// instead of waiting for the next tick, and a rebuilt stale day stops
+		// under-reporting retries the moment it is fresh.
+		if err := s.statsFromDaily(); err != nil {
+			log.Printf("warning: stats after rollup %s: %v", day, err)
+		}
 	}
 	s.rollup.setCurrent("")
+	// Publish once more even when nothing was built: a store whose rollup was
+	// already complete gets exact counters right after boot, not at the next
+	// tick (and a walk that only skipped fresh days still seeds them).
+	if err := s.statsFromDaily(); err != nil {
+		log.Printf("warning: stats after rollup: %v", err)
+	}
 	// Reconcile against the database: it is the truth, the counters a mirror.
 	finalTotal, finalDone := total, done
 	if t, d, err := s.store.RollupCounts(); err != nil {
@@ -2010,21 +2031,13 @@ func (s *Server) hydrateStats() error {
 	if s.store == nil {
 		return nil
 	}
-	total, ok, rate429, server5xx, retries, err := s.store.EventCounts()
+	// The counters live in `daily`: summing the rollup costs O(days), not
+	// O(events), so boot no longer pays for the length of the log.
+	totals, err := s.store.StatsTotals()
 	if err != nil {
 		return err
 	}
-	s.st.total.Store(total)
-	s.st.ok.Store(ok)
-	s.st.rateLim.Store(rate429)
-	s.st.server.Store(server5xx)
-	s.st.retries.Store(retries)
-
-	// Hydrate compression counters from persisted events.
-	if compReq, saved, err := s.store.CompressionCounts(); err == nil {
-		s.st.compressed.Store(compReq)
-		s.st.saved.Store(saved)
-	}
+	s.applyStats(totals)
 
 	// RecentEvents returns newest-first; Add() writes to the ring head,
 	// so we insert oldest-first to end up with newest at the head.
@@ -2067,7 +2080,43 @@ func (s *Server) hydrateStats() error {
 			TokensSaved:        e.TokensSaved,
 		})
 	}
-	log.Printf("hydrated: total=%d, recent=%d", total, len(evs))
+	log.Printf("hydrated: total=%d, recent=%d", totals.Total, len(evs))
+	return nil
+}
+
+// applyStats publishes a `daily` aggregate into the in-memory counters, which
+// are a cache of the rollup: seeded from it at boot, incremented live by
+// record() between rebuilds, republished after every rebuild.
+func (s *Server) applyStats(t Totals) {
+	s.st.total.Store(t.Total)
+	s.st.ok.Store(t.OK)
+	s.st.rateLim.Store(t.Rate429)
+	s.st.server.Store(t.Server5xx)
+	s.st.retries.Store(t.Retries)
+	s.st.compressed.Store(t.CompressedReqs)
+	s.st.saved.Store(t.TokensSaved)
+}
+
+// statsFromDaily republishes the counters from `daily` after a rollup write:
+// boot, each day the backfill builds, and every 60s tick (paygLoop's
+// rollupRecent rebuilds today and yesterday there).
+//
+// Absolute rather than additive: each tick's rebuild re-derives today and
+// yesterday from the event log, so the sum already includes everything the
+// atomics counted since the last rebuild. The only requests an assignment can
+// knock off are the ones landing between a day's rebuild and this read - a
+// sub-millisecond window, and the next tick re-includes them. Never-only-raise
+// would instead freeze the drift that a reclassified status (UpdateEventStatus)
+// or a backfilled tokens_saved (UpdateEventMetrics) introduces.
+func (s *Server) statsFromDaily() error {
+	if s.store == nil || s.st == nil {
+		return nil
+	}
+	t, err := s.store.StatsTotals()
+	if err != nil {
+		return err
+	}
+	s.applyStats(t)
 	return nil
 }
 
