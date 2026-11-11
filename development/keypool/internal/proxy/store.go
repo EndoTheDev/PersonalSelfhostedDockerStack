@@ -781,6 +781,22 @@ func (s *Store) DaysWithEvents() ([]string, error) {
 	return days, nil
 }
 
+// FirstEventDay returns the local day of the oldest event, or "" when the
+// log is empty. SQLite answers min() from the ts index without a scan, so
+// this is one seek — cheap enough for the activity handler to report the
+// bound on every year view: the client must not walk navigation past the
+// first year that has any history.
+func (s *Store) FirstEventDay() (string, error) {
+	var ts sql.NullInt64
+	if err := s.db.QueryRow(`SELECT min(ts) FROM events`).Scan(&ts); err != nil {
+		return "", err
+	}
+	if !ts.Valid {
+		return "", nil
+	}
+	return localDay(time.UnixMilli(ts.Int64)), nil
+}
+
 // startOfLocalDay is midnight local for the day ts falls in.
 func startOfLocalDay(ts int64) time.Time {
 	t := time.UnixMilli(ts)
