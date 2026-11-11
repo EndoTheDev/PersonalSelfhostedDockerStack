@@ -16,7 +16,7 @@ func dailyDump(t *testing.T, s *Store, day string) []string {
 	rows, err := s.db.Query(`SELECT day||'|'||model||'|'||key_id||'|'||status_class||'|'||requests||'|'||
 		prompt_tokens||'|'||cached_tokens||'|'||output_tokens||'|'||latency_sum||'|'||latency_n||'|'||
 		tps_sum||'|'||tps_n||'|'||tokens_saved||'|'||compressed_requests||'|'||compressed_prompt_tokens||'|'||
-		pre_bytes||'|'||post_bytes
+		pre_bytes||'|'||post_bytes||'|'||COALESCE(retries, -1)
 		FROM daily WHERE day = ? ORDER BY model, key_id, status_class`, day)
 	if err != nil {
 		t.Fatalf("dump daily: %v", err)

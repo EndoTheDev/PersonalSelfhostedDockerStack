@@ -45,7 +45,7 @@ func TestBackfillRollupSkipsBuiltDays(t *testing.T) {
 	}
 	wantB := dailyDump(t, s, dayB)
 
-	srv := &Server{store: s}
+	srv := statsServer(t, s)
 	built := backfillDays(t, srv)
 
 	if len(built) != 2 || built[0] != dayA || built[1] != dayC {
@@ -124,7 +124,7 @@ func TestBackfillRollupLeavesTickerDays(t *testing.T) {
 	seedEvent(t, s, atYest.Add(time.Hour).UnixMilli(), "/api/chat", "glm-5.3", 10, 2)
 	seedEvent(t, s, atOlder.Add(time.Hour).UnixMilli(), "/api/chat", "glm-5.3", 10, 2)
 
-	srv := &Server{store: s}
+	srv := statsServer(t, s)
 	built := backfillDays(t, srv)
 
 	if len(built) != 1 || built[0] != older {
@@ -298,7 +298,7 @@ func TestRollupCountsSkipFutureDays(t *testing.T) {
 		seedEvent(t, s, at.Add(time.Hour).UnixMilli(), "/api/chat", "glm-5.3", 10, 2)
 	}
 
-	srv := &Server{store: s}
+	srv := statsServer(t, s)
 	if built := backfillDays(t, srv); len(built) != 2 || built[0] != day1 || built[1] != day2 {
 		t.Fatalf("built %v, want exactly the two old days [%s %s]", built, day1, day2)
 	}
